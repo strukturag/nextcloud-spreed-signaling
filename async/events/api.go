@@ -45,6 +45,10 @@ type AsyncMessage struct {
 
 	SendOffer *SendOfferMessage `json:"sendoffer,omitempty"`
 
+	// RestrictToRoom limits delivery of the message to sessions that are
+	// currently in the given room.
+	RestrictToRoom *AsyncRoomRestriction `json:"restricttoroom,omitempty"`
+
 	Id string `json:"id"`
 }
 
@@ -64,6 +68,11 @@ type AsyncRoomMessage struct {
 
 	// Time (in nanoseconds) when the session left the room ("sessionleft").
 	LeftTime int64 `json:"lefttime,omitempty"`
+}
+
+type AsyncRoomRestriction struct {
+	RoomId    string `json:"roomid"`
+	BackendId string `json:"backendid"`
 }
 
 type SendOfferMessage struct {
