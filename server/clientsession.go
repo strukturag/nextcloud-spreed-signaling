@@ -1867,6 +1867,11 @@ func (s *ClientSession) filterAsyncMessage(msg *events.AsyncMessage) *api.Server
 			}
 		case "control":
 			if msg.Message.Control != nil {
+				if !isSessionInRestrictedRoom(s, msg.RestrictToRoom) {
+					// Control messages are only allowed to sessions in the same room.
+					return nil
+				}
+
 				if sender := msg.Message.Control.Sender; sender != nil {
 					if sender.SessionId == s.PublicId() {
 						// Don't send message back to sender (can happen if sent to user or room)
