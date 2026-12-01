@@ -1741,6 +1741,138 @@ func Test_SubscriberAlreadyJoinedAttachError(t *testing.T) {
 	test_JanusSubscriberAlreadyJoined(t)
 }
 
+type trickleOrderListener struct {
+	*TestMcuListener
+
+	mu     sync.Mutex
+	events []string
+}
+
+func (l *trickleOrderListener) OnIceCandidate(client sfu.Client, candidate any) {
+	l.record("candidate")
+}
+
+func (l *trickleOrderListener) record(event string) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	l.events = append(l.events, event)
+}
+
+func (l *trickleOrderListener) recorded() []string {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return append([]string(nil), l.events...)
+}
+
+// Janus in full-trickle mode may emit the local candidate of a re-joined
+// subscriber handle before the offer. The client must receive the offer first,
+// as for a subscriber that joins for the first time.
+func Test_SubscriberAlreadyJoinedTrickleOrder(t *testing.T) {
+	t.Parallel()
+	require := require.New(t)
+	assert := assert.New(t)
+
+	mcu, gateway := newMcuJanusForTesting(t)
+	gateway.RegisterHandlers(map[string]janustest.JanusHandler{
+		"configure": func(room *janustest.JanusRoom, body, jsep api.StringMap) (any, *janus.ErrorMsg) {
+			return &janus.EventMsg{
+				Jsep: api.StringMap{
+					"type": "answer",
+					"sdp":  mock.MockSdpAnswerAudioAndVideo,
+				},
+			}, nil
+		},
+	})
+
+	ctx, cancel := context.WithTimeout(context.Background(), testTimeout)
+	defer cancel()
+
+	pubId := api.PublicSessionId("publisher-id")
+	pubListener := &TestMcuListener{
+		id: pubId,
+	}
+	initiator := &TestMcuInitiator{
+		country: "DE",
+	}
+
+	pub, err := mcu.NewPublisher(ctx, pubListener, pubId, "sid", sfu.StreamTypeVideo, sfu.NewPublisherSettings{}, initiator)
+	require.NoError(err)
+
+	defer pub.Close(context.Background())
+
+	msgData := &api.MessageClientMessageData{
+		Type:     "offer",
+		RoomType: "video",
+		Payload: api.StringMap{
+			"sdp": mock.MockSdpOfferAudioAndVideo,
+		},
+	}
+	require.NoError(msgData.CheckValid())
+	payload, err := json.Marshal(msgData)
+	require.NoError(err)
+	msg := &api.MessageClientMessage{
+		Recipient: api.MessageClientMessageRecipient{
+			Type:      "session",
+			SessionId: pubId,
+		},
+		Data: payload,
+	}
+
+	ch := make(chan struct{})
+	pub.SendMessage(ctx, msg, msgData, func(err error, sm api.StringMap) {
+		defer func() {
+			ch <- struct{}{}
+		}()
+
+		assert.NoError(err)
+		assert.Equal(mock.MockSdpAnswerAudioAndVideo, sm["sdp"])
+	})
+	<-ch
+
+	subListener := &trickleOrderListener{
+		TestMcuListener: &TestMcuListener{
+			id: pubId,
+		},
+	}
+
+	sub, err := mcu.NewSubscriber(ctx, subListener, pubId, sfu.StreamTypeVideo, initiator)
+	require.NoError(err)
+
+	defer sub.Close(context.Background())
+
+	msgData = &api.MessageClientMessageData{
+		Type:     "requestoffer",
+		RoomType: "video",
+	}
+	require.NoError(msgData.CheckValid())
+	payload, err = json.Marshal(msgData)
+	require.NoError(err)
+	msg = &api.MessageClientMessage{
+		Recipient: api.MessageClientMessageRecipient{
+			Type:      "session",
+			SessionId: pubId,
+		},
+		Data: payload,
+	}
+
+	sub.SendMessage(ctx, msg, msgData, func(err error, sm api.StringMap) {
+		defer func() {
+			ch <- struct{}{}
+		}()
+
+		if assert.NoError(err) {
+			assert.Equal(mock.MockSdpOfferAudioAndVideo, sm["sdp"])
+			subListener.record("offer")
+		}
+	})
+	<-ch
+
+	assert.Eventually(func() bool {
+		return len(subListener.recorded()) >= 2
+	}, time.Second, 10*time.Millisecond)
+	assert.Equal([]string{"offer", "candidate"}, subListener.recorded())
+}
+
 func Test_SubscriberTimeout(t *testing.T) {
 	t.Parallel()
 	require := require.New(t)

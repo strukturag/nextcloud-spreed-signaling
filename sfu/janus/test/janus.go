@@ -280,6 +280,20 @@ func (g *JanusGateway) processMessage(session *janus.Session, handle *JanusHandl
 
 			sdp := publisher.sdp.Load()
 
+			if strings.Contains(g.t.Name(), "TrickleOrder") {
+				// Janus in full-trickle mode may send its local candidate
+				// before the response that carries the offer.
+				trickle := &janus.TrickleMsg{
+					Session: session.Id,
+					Handle:  handle.id,
+				}
+				trickle.Candidate.SdpMid = "0"
+				trickle.Candidate.Candidate = "candidate:1 1 udp 2015363327 192.0.2.1 20000 typ host"
+				g.simulateEvent(0, session, handle, trickle)
+				// Give an event loop that is already running time to forward it.
+				time.Sleep(50 * time.Millisecond)
+			}
+
 			// Simulate "connected" event for subscriber.
 			g.simulateEvent(15*time.Millisecond, session, handle, &janus.WebRTCUpMsg{
 				Session: session.Id,
