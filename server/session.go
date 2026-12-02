@@ -62,6 +62,8 @@ type Session interface {
 
 	SendError(e *api.Error) bool
 	SendMessage(message *api.ServerMessage) bool
+	// QueueMessage sends a message without blocking the caller.
+	QueueMessage(message *api.ServerMessage)
 }
 
 type SessionWithInCall interface {
