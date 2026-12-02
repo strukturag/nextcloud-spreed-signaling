@@ -3515,16 +3515,15 @@ func (h *Hub) processRoomDeleted(room *Room, message *talk.BackendServerRoomRequ
 	for _, session := range sessions {
 		session.SetPendingCloseRoom(roomId)
 		// The session is no longer in the room
-		// Don't block processing further events of the room if a session is slow.
-		if _, ok := session.(*VirtualSession); !ok {
-			session.QueueMessage(msg)
-		}
-		session.LeaveRoom(true)
 		switch sess := session.(type) {
 		case *ClientSession:
-			if client := sess.GetClient(); client != nil {
-				sess.QueueMessage(h.newRoomResponse(nil, nil))
-			}
+			// Don't block processing further events of the room if a session is slow.
+			sess.LeaveDeletedRoom(room, msg)
+		case *VirtualSession:
+			sess.LeaveRoom(true)
+		default:
+			session.QueueMessage(msg)
+			session.LeaveRoom(true)
 		}
 	}
 }
