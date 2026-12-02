@@ -1880,14 +1880,26 @@ func (h *Hub) DisconnectSessionByRoomSessionId(sessionId api.PublicSessionId, ro
 }
 
 func (h *Hub) disconnectSessionWithReason(session Session, reason string) {
-	session.LeaveRoom(false)
-	switch sess := session.(type) {
-	case *ClientSession:
+	sess, ok := session.(*ClientSession)
+	if !ok {
+		session.LeaveRoom(false)
+		session.Close()
+		return
+	}
+
+	// The session must have left the room before a session with the same room
+	// session id joins. The remaining cleanup is done when leaving the room below.
+	sess.detachFromRoom()
+
+	// Don't block the caller (e.g. a session joining with the same room session
+	// id) if the client of the disconnected session is slow.
+	go func() {
+		sess.LeaveRoom(false)
 		if client := sess.GetClient(); client != nil {
 			client.SendByeResponseWithReason(nil, reason)
 		}
-	}
-	session.Close()
+		sess.Close()
+	}()
 }
 
 func (h *Hub) sendRoom(session *ClientSession, message *api.ClientMessage, room *Room) bool {
