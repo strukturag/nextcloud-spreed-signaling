@@ -3717,6 +3717,149 @@ func TestRoomMessageSlowSession(t *testing.T) {
 	}
 }
 
+func TestRoomBackendRequestSlowSession(t *testing.T) {
+	t.Parallel()
+
+	testcases := map[string]struct {
+		request func(roomId string, hello *api.HelloServerMessage) *talk.BackendServerRoomRequest
+		check   func(ctx context.Context, t *testing.T, client *TestClient, roomId string)
+	}{
+		"incall": {
+			request: func(roomId string, hello *api.HelloServerMessage) *talk.BackendServerRoomRequest {
+				return &talk.BackendServerRoomRequest{
+					Type: "incall",
+					InCall: &talk.BackendRoomInCallRequest{
+						InCall: json.RawMessage("0"),
+						Changed: []api.StringMap{
+							{
+								// The room receives the public session id from the backend server.
+								"sessionId": hello.SessionId,
+								"inCall":    0,
+							},
+						},
+					},
+				}
+			},
+		},
+		"delete": {
+			request: func(roomId string, hello *api.HelloServerMessage) *talk.BackendServerRoomRequest {
+				return &talk.BackendServerRoomRequest{
+					Type:   "delete",
+					Delete: &talk.BackendRoomDeleteRequest{},
+				}
+			},
+			check: func(ctx context.Context, t *testing.T, client *TestClient, roomId string) {
+				assert := assert.New(t)
+				if msg, ok := client.RunUntilMessage(ctx); ok {
+					if checkMessageType(t, msg, "event") {
+						assert.Equal("roomlist", msg.Event.Target)
+						assert.Equal("disinvite", msg.Event.Type)
+						assert.Equal(roomId, msg.Event.Disinvite.RoomId)
+					}
+				}
+				if msg, ok := client.RunUntilMessage(ctx); ok {
+					if checkMessageType(t, msg, "room") {
+						assert.Empty(msg.Room.RoomId)
+					}
+				}
+			},
+		},
+	}
+
+	for name, tc := range testcases {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			require := require.New(t)
+			assert := assert.New(t)
+			hub, _, _, server := CreateHubForTest(t)
+
+			ctx, cancel := context.WithTimeout(context.Background(), testTimeout)
+			defer cancel()
+
+			client1, hello1 := NewTestClientWithHello(ctx, t, server, hub, testDefaultUserId+"1")
+			client2, hello2 := NewTestClientWithHello(ctx, t, server, hub, testDefaultUserId+"2")
+
+			roomId := "test-room"
+			roomMsg := MustSucceed2(t, client1.JoinRoom, ctx, roomId)
+			require.Equal(roomId, roomMsg.Room.RoomId)
+			client1.RunUntilJoined(ctx, hello1.Hello)
+
+			roomMsg = MustSucceed2(t, client2.JoinRoom, ctx, roomId)
+			require.Equal(roomId, roomMsg.Room.RoomId)
+			client2.RunUntilJoined(ctx, hello1.Hello, hello2.Hello)
+			client1.RunUntilJoined(ctx, hello2.Hello)
+
+			room := hub.getRoom(roomId)
+			require.NotNil(room)
+
+			session2, ok := hub.GetSessionByPublicId(hello2.Hello.SessionId).(*ClientSession)
+			require.True(ok)
+
+			// Simulate a slow connection of the second client.
+			slow := &blockingTestClient{
+				ctx:     ctx,
+				blocked: make(chan struct{}, 1),
+				release: make(chan struct{}),
+			}
+			session2.mu.Lock()
+			slow.ClientWithSession = session2.client
+			session2.client = slow
+			session2.mu.Unlock()
+			defer func() {
+				session2.mu.Lock()
+				defer session2.mu.Unlock()
+				if session2.client == slow {
+					session2.client = slow.ClientWithSession
+				}
+			}()
+
+			// The session is locked while sending to the slow client.
+			data := json.RawMessage(`{"type":"test"}`)
+			go session2.SendMessage(&api.ServerMessage{
+				Type: "message",
+				Message: &api.MessageServerMessage{
+					Sender: &api.MessageServerMessageSender{
+						Type:      "session",
+						SessionId: hello1.Hello.SessionId,
+						UserId:    hello1.Hello.UserId,
+					},
+					Data: data,
+				},
+			})
+			select {
+			case <-slow.blocked:
+			case <-ctx.Done():
+				require.NoError(ctx.Err())
+			}
+
+			processed := make(chan struct{})
+			go func() {
+				defer close(processed)
+				room.processAsyncMessage(&events.AsyncMessage{
+					Type: "room",
+					Room: tc.request(roomId, hello2.Hello),
+				})
+			}()
+
+			// Processing events of the room is not blocked by the slow session.
+			select {
+			case <-processed:
+			case <-ctx.Done():
+				require.NoError(ctx.Err())
+			}
+
+			close(slow.release)
+			var payload json.RawMessage
+			if checkReceiveClientMessage(ctx, t, client2, "session", hello1.Hello, &payload) {
+				assert.JSONEq(string(data), string(payload))
+			}
+			if tc.check != nil {
+				tc.check(ctx, t, client2, roomId)
+			}
+		})
+	}
+}
+
 func TestSfuCandidateSlowSession(t *testing.T) {
 	t.Parallel()
 	require := require.New(t)

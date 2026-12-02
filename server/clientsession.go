@@ -610,7 +610,15 @@ func (s *ClientSession) SubscribeRoomEvents(roomid string, roomSessionId api.Roo
 // LeaveCall releases the media of the session after it left the call in the
 // given room. Nothing happens if the session moved to a different room or
 // joined the call again in the meantime.
+// The media is released from the goroutine processing the events of the
+// session, so the caller is not blocked by a slow client.
 func (s *ClientSession) LeaveCall(room *Room) {
+	s.asyncQueue.Execute(func() {
+		s.leaveCall(room)
+	})
+}
+
+func (s *ClientSession) leaveCall(room *Room) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
@@ -622,6 +630,30 @@ func (s *ClientSession) LeaveCall(room *Room) {
 
 	s.logger.Printf("Session %s left call %s", s.PublicId(), room.Id())
 	s.releaseMcuObjects()
+}
+
+// LeaveDeletedRoom sends the given message and leaves the deleted room from the
+// goroutine processing the events of the session, so the caller is not blocked
+// by a slow client. The session doesn't leave the room if it moved to a
+// different room in the meantime.
+func (s *ClientSession) LeaveDeletedRoom(room *Room, message *api.ServerMessage) {
+	s.asyncQueue.Execute(func() {
+		s.SendMessage(message)
+
+		s.mu.Lock()
+		if s.GetRoom() != room {
+			s.mu.Unlock()
+			return
+		}
+
+		s.doLeaveRoom(true)
+		hasClient := s.client != nil
+		s.mu.Unlock()
+
+		if hasClient {
+			s.SendMessage(s.hub.newRoomResponse(nil, nil))
+		}
+	})
 }
 
 func (s *ClientSession) LeaveRoom(notify bool) *Room {
