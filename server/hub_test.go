@@ -4567,6 +4567,94 @@ func TestClientTakeoverRoomSession(t *testing.T) {
 	}
 }
 
+func TestClientTakeoverRoomSessionSlowPreviousClient(t *testing.T) {
+	t.Parallel()
+	require := require.New(t)
+	assert := assert.New(t)
+	hub, _, _, server := CreateHubForTest(t)
+
+	ctx, cancel := context.WithTimeout(context.Background(), testTimeout)
+	defer cancel()
+
+	client1, hello1 := NewTestClientWithHello(ctx, t, server, hub, testDefaultUserId+"1")
+
+	roomId := "test-room-takeover-room-session"
+	roomSessionid := api.RoomSessionId("room-session-id")
+	roomMsg := MustSucceed3(t, client1.JoinRoomWithRoomSession, ctx, roomId, roomSessionid)
+	require.Equal(roomId, roomMsg.Room.RoomId)
+	client1.RunUntilJoined(ctx, hello1.Hello)
+
+	session1, ok := hub.GetSessionByPublicId(hello1.Hello.SessionId).(*ClientSession)
+	require.True(ok)
+
+	// Simulate a slow connection of the first client.
+	slow := &blockingTestClient{
+		ctx:     ctx,
+		blocked: make(chan struct{}, 1),
+		release: make(chan struct{}),
+	}
+	session1.mu.Lock()
+	slow.ClientWithSession = session1.client
+	session1.client = slow
+	session1.mu.Unlock()
+	defer func() {
+		session1.mu.Lock()
+		defer session1.mu.Unlock()
+		if session1.client == slow {
+			session1.client = slow.ClientWithSession
+		}
+	}()
+
+	// The session is locked while sending to the slow client.
+	data := json.RawMessage(`{"type":"test"}`)
+	go session1.SendMessage(&api.ServerMessage{
+		Type: "message",
+		Message: &api.MessageServerMessage{
+			Sender: &api.MessageServerMessageSender{
+				Type:      "session",
+				SessionId: hello1.Hello.SessionId,
+				UserId:    hello1.Hello.UserId,
+			},
+			Data: data,
+		},
+	})
+	select {
+	case <-slow.blocked:
+	case <-ctx.Done():
+		require.NoError(ctx.Err())
+	}
+
+	client2, hello2 := NewTestClientWithHello(ctx, t, server, hub, testDefaultUserId+"2")
+
+	// Joining with the same room session id is not blocked by the slow client.
+	joinCtx, joinCancel := context.WithTimeout(ctx, 2*time.Second)
+	defer joinCancel()
+	roomMsg = MustSucceed3(t, client2.JoinRoomWithRoomSession, joinCtx, roomId, roomSessionid)
+	require.Equal(roomId, roomMsg.Room.RoomId)
+
+	sid, err := hub.GetSessionIdByRoomSessionId(ctx, roomSessionid, false)
+	require.NoError(err)
+	assert.Equal(hello2.Hello.SessionId, sid)
+
+	close(slow.release)
+	var payload json.RawMessage
+	if checkReceiveClientMessage(ctx, t, client1, "session", hello1.Hello, &payload) {
+		assert.JSONEq(string(data), string(payload))
+	}
+	if msg, ok := client1.RunUntilMessage(ctx); ok {
+		if checkMessageType(t, msg, "bye") {
+			assert.Equal("room_session_reconnected", msg.Bye.Reason)
+		}
+	}
+	client1.RunUntilClosed(ctx)
+	assert.Nil(hub.GetSessionByPublicId(hello1.Hello.SessionId))
+
+	// The mapping of the new session is not removed by the closed session.
+	sid, err = hub.GetSessionIdByRoomSessionId(ctx, roomSessionid, false)
+	require.NoError(err)
+	assert.Equal(hello2.Hello.SessionId, sid)
+}
+
 func RunTestClientTakeoverRoomSession(t *testing.T) {
 	require := require.New(t)
 	assert := assert.New(t)

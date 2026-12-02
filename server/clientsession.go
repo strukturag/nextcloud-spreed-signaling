@@ -689,6 +689,22 @@ func (s *ClientSession) LeaveRoomWithMessage(notify bool, message *api.ClientMes
 	return s.doLeaveRoom(notify)
 }
 
+// detachFromRoom stops receiving events of the current room and removes the
+// session from it. It doesn't acquire the session lock, so it can't be blocked
+// by a slow client. The session must still leave the room afterwards to
+// release its remaining resources.
+func (s *ClientSession) detachFromRoom() {
+	room := s.GetRoom()
+	if room == nil {
+		return
+	}
+
+	if err := s.events.UnregisterRoomListener(room.Id(), s.Backend(), s); err != nil && !errors.Is(err, nats.ErrConnectionClosed) {
+		s.logger.Printf("Error unsubscribing room listener for %s in session %s: %s", room.Id(), s.publicId, err)
+	}
+	room.RemoveSession(s)
+}
+
 // +checklocks:s.mu
 func (s *ClientSession) doLeaveRoom(notify bool) *Room {
 	room := s.GetRoom()
