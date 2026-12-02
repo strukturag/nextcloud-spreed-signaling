@@ -980,13 +980,15 @@ func (h *Hub) checkExpiredSessions(now time.Time) {
 func (h *Hub) checkAnonymousSessions(now time.Time) {
 	for session, timeout := range h.anonymousSessions {
 		if now.After(timeout) {
-			// This will close the client connection.
-			h.mu.Unlock()
-			if client := session.GetClient(); client != nil {
-				client.SendByeResponseWithReason(nil, "room_join_timeout")
-			}
-			session.Close()
-			h.mu.Lock()
+			delete(h.anonymousSessions, session)
+			// Don't block housekeeping if the client is slow.
+			go func() {
+				// This will close the client connection.
+				if client := session.GetClient(); client != nil {
+					client.SendByeResponseWithReason(nil, "room_join_timeout")
+				}
+				session.Close()
+			}()
 		}
 	}
 }
@@ -995,10 +997,15 @@ func (h *Hub) checkAnonymousSessions(now time.Time) {
 func (h *Hub) checkInitialHello(now time.Time) {
 	for client, timeout := range h.expectHelloClients {
 		if now.After(timeout) {
-			// This will close the client connection.
-			h.mu.Unlock()
-			client.SendByeResponseWithReason(nil, "hello_timeout")
-			h.mu.Lock()
+			delete(h.expectHelloClients, client)
+			// Don't block housekeeping if the client is slow.
+			go func() {
+				// This will close the client connection.
+				if !client.SendByeResponseWithReason(nil, "hello_timeout") {
+					// The timeout is not checked again, so make sure the client is closed.
+					client.Close()
+				}
+			}()
 		}
 	}
 }
