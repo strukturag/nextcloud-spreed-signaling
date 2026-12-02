@@ -1127,15 +1127,10 @@ func (r *Room) publishLocal(message *api.ServerMessage) (err error) {
 		return nil
 	}
 
-	var wg sync.WaitGroup
+	// Don't block processing further events of the room if a session is slow.
 	for _, session := range sessions {
-		wg.Go(func() {
-			if !session.SendMessage(message) {
-				r.logger.Printf("error sending %+v to session %s in room %s", message, session.PublicId(), r.Id())
-			}
-		})
+		session.QueueMessage(message)
 	}
-	wg.Wait()
 
 	return nil
 }
@@ -1855,9 +1850,7 @@ func (r *Room) publishUsersInCallChangedAll(inCall int, keep map[api.PublicSessi
 		// The sessions must not be accessed while holding the room lock, as the
 		// session lock must be acquired before the room lock.
 		for _, session := range notify {
-			if !session.SendMessage(message) {
-				r.logger.Printf("Could not send incall message from room %s to %s", r.Id(), session.PublicId())
-			}
+			session.QueueMessage(message)
 		}
 	}
 	for _, session := range left {
@@ -2243,7 +2236,7 @@ func (r *Room) getClientSession(sessionId api.PublicSessionId) *ClientSession {
 }
 
 func (r *Room) publishSwitchTo(message *talk.BackendRoomSwitchToMessageRequest) {
-	var wg sync.WaitGroup
+	// Don't block processing further events of the room if a session is slow.
 	if len(message.SessionsList) > 0 {
 		msg := &api.ServerMessage{
 			Type: "event",
@@ -2262,11 +2255,7 @@ func (r *Room) publishSwitchTo(message *talk.BackendRoomSwitchToMessageRequest) 
 				continue
 			}
 
-			wg.Go(func() {
-				if !session.SendMessage(msg) {
-					r.logger.Printf("Error sending switchto event to session %s", sessionId)
-				}
-			})
+			session.QueueMessage(msg)
 		}
 	}
 
@@ -2277,26 +2266,19 @@ func (r *Room) publishSwitchTo(message *talk.BackendRoomSwitchToMessageRequest) 
 				continue
 			}
 
-			wg.Go(func() {
-				msg := &api.ServerMessage{
-					Type: "event",
-					Event: &api.EventServerMessage{
-						Target: "room",
-						Type:   "switchto",
-						SwitchTo: &api.EventServerMessageSwitchTo{
-							RoomId:  message.RoomId,
-							Details: details,
-						},
+			session.QueueMessage(&api.ServerMessage{
+				Type: "event",
+				Event: &api.EventServerMessage{
+					Target: "room",
+					Type:   "switchto",
+					SwitchTo: &api.EventServerMessageSwitchTo{
+						RoomId:  message.RoomId,
+						Details: details,
 					},
-				}
-
-				if !session.SendMessage(msg) {
-					r.logger.Printf("Error sending switchto event to session %s", sessionId)
-				}
+				},
 			})
 		}
 	}
-	wg.Wait()
 }
 
 func (r *Room) notifyInternalRoomDeleted() {
@@ -2314,7 +2296,7 @@ func (r *Room) notifyInternalRoomDeleted() {
 	sessions := slices.Collect(maps.Keys(r.internalSessions))
 	r.mu.RUnlock()
 	for _, s := range sessions {
-		s.SendMessage(msg)
+		s.QueueMessage(msg)
 	}
 }
 

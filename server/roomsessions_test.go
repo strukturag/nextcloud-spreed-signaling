@@ -121,6 +121,9 @@ func (s *DummySession) SendMessage(message *api.ServerMessage) bool {
 	return false
 }
 
+func (s *DummySession) QueueMessage(message *api.ServerMessage) {
+}
+
 func checkSession(t *testing.T, sessions RoomSessions, sessionId api.PublicSessionId, roomSessionId api.RoomSessionId) Session {
 	session := &DummySession{
 		publicId: sessionId,

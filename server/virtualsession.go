@@ -397,3 +397,7 @@ func (s *VirtualSession) SendError(e *api.Error) bool {
 func (s *VirtualSession) SendMessage(message *api.ServerMessage) bool {
 	return s.session.SendMessage(message)
 }
+
+func (s *VirtualSession) QueueMessage(message *api.ServerMessage) {
+	s.session.QueueMessage(message)
+}
