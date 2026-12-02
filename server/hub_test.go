@@ -3788,6 +3788,92 @@ func TestSfuCandidateSlowSession(t *testing.T) {
 	}
 }
 
+func TestResumeSessionSlowPreviousClient(t *testing.T) {
+	t.Parallel()
+	require := require.New(t)
+	assert := assert.New(t)
+	hub, _, _, server := CreateHubForTest(t)
+
+	ctx, cancel := context.WithTimeout(context.Background(), testTimeout)
+	defer cancel()
+
+	client1, hello1 := NewTestClientWithHello(ctx, t, server, hub, testDefaultUserId+"1")
+
+	session, ok := hub.GetSessionByPublicId(hello1.Hello.SessionId).(*ClientSession)
+	require.True(ok)
+
+	// Simulate a slow connection of the client, the session is blocked while
+	// sending a message.
+	slow := &blockingTestClient{
+		ctx:     ctx,
+		blocked: make(chan struct{}, 1),
+		release: make(chan struct{}),
+	}
+	session.mu.Lock()
+	slow.ClientWithSession = session.client
+	session.client = slow
+	session.mu.Unlock()
+	defer func() {
+		session.mu.Lock()
+		defer session.mu.Unlock()
+		if session.client == slow {
+			session.client = slow.ClientWithSession
+		}
+	}()
+
+	session.QueueMessage(&api.ServerMessage{
+		Type: "event",
+		Event: &api.EventServerMessage{
+			Target: "room",
+			Type:   "message",
+			Message: &api.RoomEventMessage{
+				RoomId: "test-room",
+				Data:   json.RawMessage(`{"type":"test"}`),
+			},
+		},
+	})
+	select {
+	case <-slow.blocked:
+	case <-ctx.Done():
+		require.NoError(ctx.Err())
+	}
+
+	// Resume the session from a new connection while the previous is blocked.
+	client2 := NewTestClient(t, server, hub)
+	defer client2.CloseWithBye()
+	require.NoError(client2.SendHelloResume(hello1.Hello.ResumeId))
+
+	// Give the hub some time to process the resume request.
+	time.Sleep(100 * time.Millisecond)
+
+	// Other clients can still connect.
+	ctx3, cancel3 := context.WithTimeout(ctx, time.Second)
+	defer cancel3()
+	client3 := NewTestClient(t, server, hub)
+	defer client3.CloseWithBye()
+	require.NoError(client3.SendHello(testDefaultUserId + "3"))
+	if hello3, ok := client3.RunUntilHello(ctx3); ok {
+		assert.Equal(testDefaultUserId+"3", hello3.Hello.UserId)
+	}
+
+	close(slow.release)
+	if hello2, ok := client2.RunUntilHello(ctx); ok {
+		assert.Equal(hello1.Hello.SessionId, hello2.Hello.SessionId)
+		assert.Equal(hello1.Hello.ResumeId, hello2.Hello.ResumeId)
+	}
+
+	if msg, ok := client1.RunUntilRoomMessage(ctx); ok {
+		assert.Equal("test-room", msg.RoomId)
+	}
+	if msg, ok := client1.RunUntilMessage(ctx); ok {
+		assert.Equal("bye", msg.Type, "%+v", msg)
+		if assert.NotNil(msg.Bye, "%+v", msg) {
+			assert.Equal("session_resumed", msg.Bye.Reason, "%+v", msg)
+		}
+	}
+	client1.RunUntilClosed(ctx)
+}
+
 func TestClientMessageToSessionIdWhileDisconnected(t *testing.T) {
 	t.Parallel()
 	require := require.New(t)
