@@ -1515,10 +1515,30 @@ func (h *Hub) processHello(client ClientWithSession, message *api.ClientMessage)
 			h.mu.Unlock()
 			return
 		}
+		h.mu.Unlock()
 
+		// The session lock must not be acquired while holding the hub lock, it
+		// might be held while sending to a slow (previous) client.
 		if prev := clientSession.SetClient(client); prev != nil {
 			h.logger.Printf("Closing previous client from %s for session %s", prev.RemoteAddr(), session.PublicId())
-			prev.SendByeResponseWithReason(nil, "session_resumed")
+			// Don't block the new client if the previous client is slow.
+			go prev.SendByeResponseWithReason(nil, "session_resumed")
+		}
+
+		h.mu.Lock()
+		if h.sessions[data.Sid] != session {
+			// The session was closed while resuming.
+			h.mu.Unlock()
+			clientSession.ClearClient(client)
+			statsHubSessionResumeFailed.Inc()
+			client.SendMessage(message.NewErrorServerMessage(NoSuchSession))
+			return
+		}
+		if client.GetSession() != session || !client.IsConnected() {
+			// The client was replaced by another resume or disconnected in the
+			// meantime, the bookkeeping is done there.
+			h.mu.Unlock()
+			return
 		}
 
 		delete(h.expiredSessions, clientSession)
