@@ -61,6 +61,12 @@ type ProxySession struct {
 	// +checklocks:clientLock
 	pendingMessages []*proxy.ServerMessage
 
+	queueLock sync.Mutex
+	// +checklocks:queueLock
+	queue []func()
+	// +checklocks:queueLock
+	queueRunning bool
+
 	publishersLock sync.Mutex
 	// +checklocks:publishersLock
 	publishers map[string]sfu.Publisher
@@ -219,6 +225,47 @@ func (s *ProxySession) sendMessage(message *proxy.ServerMessage) {
 	s.clientLock.Unlock()
 	if client != nil {
 		client.SendMessage(message)
+	}
+}
+
+// queueMessage sends a message without blocking the caller, so a slow client
+// only delays its own messages. Queued messages are sent in order.
+func (s *ProxySession) queueMessage(message *proxy.ServerMessage) {
+	s.execute(func() {
+		s.sendMessage(message)
+	})
+}
+
+// execute runs a function from a goroutine of the session without blocking the
+// caller. Functions are executed in the order they were added.
+func (s *ProxySession) execute(f func()) {
+	s.queueLock.Lock()
+	defer s.queueLock.Unlock()
+
+	s.queue = append(s.queue, f)
+	if s.queueRunning {
+		return
+	}
+
+	s.queueRunning = true
+	go s.runQueue()
+}
+
+func (s *ProxySession) runQueue() {
+	for {
+		s.queueLock.Lock()
+		queue := s.queue
+		s.queue = nil
+		if len(queue) == 0 {
+			s.queueRunning = false
+			s.queueLock.Unlock()
+			return
+		}
+		s.queueLock.Unlock()
+
+		for _, f := range queue {
+			f()
+		}
 	}
 }
 
