@@ -247,7 +247,8 @@ func (p *proxyPublisher) ProcessEvent(msg *proxy.EventServerMessage) {
 	case "ice-completed":
 		p.listener.OnIceCompleted(p)
 	case "publisher-closed":
-		p.NotifyClosed()
+		// The listener might block, don't block processing other messages.
+		go p.NotifyClosed()
 	default:
 		p.logger.Printf("Unsupported event from %s: %+v", p.conn, msg)
 	}
@@ -356,7 +357,8 @@ func (s *proxySubscriber) ProcessEvent(msg *proxy.EventServerMessage) {
 		s.sid = msg.Sid
 		s.listener.SubscriberSidUpdated(s)
 	case "subscriber-closed":
-		s.NotifyClosed()
+		// The listener might block, don't block processing other messages.
+		go s.NotifyClosed()
 	default:
 		s.logger.Printf("Unsupported event from %s: %+v", s.conn, msg)
 	}
