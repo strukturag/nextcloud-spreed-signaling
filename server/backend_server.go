@@ -851,11 +851,25 @@ func (b *BackendServer) startDialoutInSession(ctx context.Context, session *Clie
 	})
 	defer session.ClearResponseHandler(id)
 
-	if !session.SendMessage(msg) {
-		return nil, api.NewError("error_notify", "Could not notify about new dialout.")
-	}
+	// Send from the goroutine processing the events of the session, so a slow
+	// client can't block the request longer than the dialout timeout.
+	var notifyFailed atomic.Bool
+	session.asyncQueue.Execute(func() {
+		if subCtx.Err() != nil {
+			// The request was cancelled or timed out while the message was queued.
+			return
+		}
+
+		if !session.SendMessage(msg) {
+			notifyFailed.Store(true)
+			cancel()
+		}
+	})
 
 	<-subCtx.Done()
+	if notifyFailed.Load() {
+		return nil, api.NewError("error_notify", "Could not notify about new dialout.")
+	}
 	if err := subCtx.Err(); err != nil {
 		if errors.Is(err, context.DeadlineExceeded) {
 			return nil, api.NewError("timeout", "Timeout while waiting for dialout to start.")
