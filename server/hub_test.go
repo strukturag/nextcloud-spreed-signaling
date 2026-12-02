@@ -6885,6 +6885,105 @@ func TestGeoipOverrides(t *testing.T) {
 	assert.EqualValues(strings.ToUpper(country3), hub.LookupCountry("192.168.10.20"))
 }
 
+func TestDialoutSlowSession(t *testing.T) {
+	t.Parallel()
+	logger := logtest.NewLoggerForTest(t)
+	ctx := log.NewLoggerContext(t.Context(), logger)
+	require := require.New(t)
+	assert := assert.New(t)
+	_, backend, _, hub, _, server := CreateBackendServerForTest(t)
+
+	ctx, cancel := context.WithTimeout(ctx, testTimeout)
+	defer cancel()
+
+	internalClient := NewTestClient(t, server, hub)
+	defer internalClient.CloseWithBye()
+	require.NoError(internalClient.SendHelloInternalWithFeatures([]string{"start-dialout"}))
+	hello := MustSucceed1(t, internalClient.RunUntilHello, ctx)
+
+	session, ok := hub.GetSessionByPublicId(hello.Hello.SessionId).(*ClientSession)
+	require.True(ok)
+
+	// Simulate a slow connection of the internal client.
+	slow := &blockingTestClient{
+		ctx:     ctx,
+		blocked: make(chan struct{}, 1),
+		release: make(chan struct{}),
+	}
+	session.mu.Lock()
+	slow.ClientWithSession = session.client
+	session.client = slow
+	session.mu.Unlock()
+	defer func() {
+		session.mu.Lock()
+		defer session.mu.Unlock()
+		if session.client == slow {
+			session.client = slow.ClientWithSession
+		}
+	}()
+
+	roomId := "12345"
+	request := &talk.BackendServerRoomRequest{
+		Type: "dialout",
+		Dialout: &talk.BackendRoomDialoutRequest{
+			Number: "+1234567890",
+		},
+	}
+
+	// The slow client blocks sending a previous message.
+	data := json.RawMessage(`{"type":"test"}`)
+	session.QueueMessage(&api.ServerMessage{
+		Type: "message",
+		Message: &api.MessageServerMessage{
+			Sender: &api.MessageServerMessageSender{
+				Type:      "session",
+				SessionId: hello.Hello.SessionId,
+				UserId:    hello.Hello.UserId,
+			},
+			Data: data,
+		},
+	})
+	select {
+	case <-slow.blocked:
+	case <-ctx.Done():
+		require.NoError(ctx.Err())
+	}
+
+	requestCtx, requestCancel := context.WithCancel(ctx)
+	defer requestCancel()
+	type result struct {
+		response any
+		err      error
+	}
+	done := make(chan result, 1)
+	go func() {
+		response, err := backend.startDialoutInSession(requestCtx, session, roomId, session.Backend(), "", request)
+		done <- result{response, err}
+	}()
+
+	// The cancelled request is not blocked by the slow client.
+	time.Sleep(100 * time.Millisecond)
+	requestCancel()
+	select {
+	case r := <-done:
+		assert.Nil(r.response)
+		assert.ErrorIs(r.err, context.Canceled)
+	case <-ctx.Done():
+		require.NoError(ctx.Err())
+	}
+
+	close(slow.release)
+	var payload json.RawMessage
+	if checkReceiveClientMessage(ctx, t, internalClient, "session", hello.Hello, &payload) {
+		assert.JSONEq(string(data), string(payload))
+	}
+
+	// The dialout request is not sent as the request was cancelled before.
+	ctx2, cancel2 := context.WithTimeout(ctx, 200*time.Millisecond)
+	defer cancel2()
+	internalClient.RunUntilErrorIs(ctx2, ErrNoMessageReceived, context.DeadlineExceeded)
+}
+
 func TestDialoutStatus(t *testing.T) {
 	t.Parallel()
 	logger := logtest.NewLoggerForTest(t)
