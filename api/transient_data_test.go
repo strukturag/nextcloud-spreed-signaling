@@ -100,7 +100,7 @@ type MockTransientListener struct {
 	data *TransientData
 }
 
-func (l *MockTransientListener) SendMessage(message *ServerMessage) bool {
+func (l *MockTransientListener) QueueMessage(message *ServerMessage) {
 	close(l.sending)
 
 	time.Sleep(10 * time.Millisecond)
@@ -110,8 +110,6 @@ func (l *MockTransientListener) SendMessage(message *ServerMessage) bool {
 	defer close(l.done)
 
 	time.Sleep(10 * time.Millisecond)
-
-	return true
 }
 
 func (l *MockTransientListener) Close() {
@@ -149,7 +147,7 @@ type initialDataListener struct {
 	sent     atomic.Int32
 }
 
-func (l *initialDataListener) SendMessage(message *ServerMessage) bool {
+func (l *initialDataListener) QueueMessage(message *ServerMessage) {
 	switch l.sent.Add(1) {
 	case 1:
 		if assert.Equal(l.t, "transient", message.Type) &&
@@ -167,7 +165,6 @@ func (l *initialDataListener) SendMessage(message *ServerMessage) bool {
 	default:
 		assert.Fail(l.t, "unexpected message", "received %+v", message)
 	}
-	return true
 }
 
 func Test_TransientDataNotifyInitial(t *testing.T) {
@@ -240,9 +237,9 @@ type changesTransientListener struct {
 	changes [][2]any
 }
 
-func (l *changesTransientListener) SendMessage(message *ServerMessage) bool {
+func (l *changesTransientListener) QueueMessage(message *ServerMessage) {
 	if message.TransientData.Type != "set" {
-		return true
+		return
 	}
 
 	// Give concurrent changes a chance to overtake this notification.
@@ -251,7 +248,6 @@ func (l *changesTransientListener) SendMessage(message *ServerMessage) bool {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	l.changes = append(l.changes, [2]any{message.TransientData.OldValue, message.TransientData.Value})
-	return true
 }
 
 func Test_TransientDataConcurrentChanges(t *testing.T) {

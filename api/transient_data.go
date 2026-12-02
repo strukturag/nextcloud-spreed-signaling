@@ -36,7 +36,9 @@ const (
 )
 
 type TransientListener interface {
-	SendMessage(message *ServerMessage) bool
+	// QueueMessage sends a message without blocking the caller, messages must
+	// be sent in the order they were queued.
+	QueueMessage(message *ServerMessage)
 }
 
 type TransientDataEntry struct {
@@ -121,7 +123,7 @@ func (n *transientNotification) send() {
 	}
 
 	for _, listener := range n.listeners {
-		listener.SendMessage(n.message)
+		listener.QueueMessage(n.message)
 	}
 }
 
@@ -172,7 +174,7 @@ func (t *TransientData) AddListener(listener TransientListener) {
 	defer t.notifyMu.Unlock()
 
 	if msg := t.addListener(listener); msg != nil {
-		listener.SendMessage(msg)
+		listener.QueueMessage(msg)
 	}
 }
 
