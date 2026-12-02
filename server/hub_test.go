@@ -3549,6 +3549,90 @@ func TestJoinRoomSupersededByLeaveAndSameJoin(t *testing.T) {
 	}
 }
 
+type blockingTestClient struct {
+	ClientWithSession
+
+	ctx     context.Context
+	blocked chan struct{}
+	release chan struct{}
+}
+
+func (c *blockingTestClient) SendMessage(message client.WritableClientMessage) bool {
+	select {
+	case c.blocked <- struct{}{}:
+	default:
+	}
+	select {
+	case <-c.release:
+	case <-c.ctx.Done():
+	}
+	return c.ClientWithSession.SendMessage(message)
+}
+
+func TestClientMessageToSessionIdSlowRecipient(t *testing.T) {
+	t.Parallel()
+	require := require.New(t)
+	assert := assert.New(t)
+	hub, _, _, server := CreateHubForTest(t)
+
+	ctx, cancel := context.WithTimeout(context.Background(), testTimeout)
+	defer cancel()
+
+	client1, hello1 := NewTestClientWithHello(ctx, t, server, hub, testDefaultUserId+"1")
+	client2, hello2 := NewTestClientWithHello(ctx, t, server, hub, testDefaultUserId+"2")
+	client3, hello3 := NewTestClientWithHello(ctx, t, server, hub, testDefaultUserId+"3")
+
+	session2, ok := hub.GetSessionByPublicId(hello2.Hello.SessionId).(*ClientSession)
+	require.True(ok)
+
+	// Simulate a slow connection of the second client.
+	slow := &blockingTestClient{
+		ctx:     ctx,
+		blocked: make(chan struct{}, 1),
+		release: make(chan struct{}),
+	}
+	session2.mu.Lock()
+	slow.ClientWithSession = session2.client
+	session2.client = slow
+	session2.mu.Unlock()
+	defer func() {
+		session2.mu.Lock()
+		defer session2.mu.Unlock()
+		session2.client = slow.ClientWithSession
+	}()
+
+	recipient2 := api.MessageClientMessageRecipient{
+		Type:      "session",
+		SessionId: hello2.Hello.SessionId,
+	}
+	recipient3 := api.MessageClientMessageRecipient{
+		Type:      "session",
+		SessionId: hello3.Hello.SessionId,
+	}
+
+	data2 := "from-1-to-2"
+	require.NoError(client1.SendMessage(recipient2, data2))
+	select {
+	case <-slow.blocked:
+	case <-ctx.Done():
+		require.NoError(ctx.Err())
+	}
+
+	// Messages to other sessions are not delayed by the slow recipient.
+	data3 := "from-1-to-3"
+	require.NoError(client1.SendMessage(recipient3, data3))
+	var payload3 string
+	if checkReceiveClientMessage(ctx, t, client3, "session", hello1.Hello, &payload3) {
+		assert.Equal(data3, payload3)
+	}
+
+	close(slow.release)
+	var payload2 string
+	if checkReceiveClientMessage(ctx, t, client2, "session", hello1.Hello, &payload2) {
+		assert.Equal(data2, payload2)
+	}
+}
+
 func TestClientMessageToSessionIdWhileDisconnected(t *testing.T) {
 	t.Parallel()
 	require := require.New(t)

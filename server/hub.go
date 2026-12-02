@@ -2711,7 +2711,9 @@ func (h *Hub) processMessageMsg(sess Session, message *api.ClientMessage) {
 			return
 		}
 
-		recipient.SendMessage(response)
+		// Don't block processing further messages of the sender if the
+		// recipient is slow.
+		recipient.QueueMessage(response)
 	} else {
 		if clientData != nil && clientData.Type == "sendoffer" {
 			if err := session.IsAllowedToSend(clientData); err != nil {
@@ -2860,7 +2862,9 @@ func (h *Hub) processControlMsg(session Session, message *api.ClientMessage) {
 		},
 	}
 	if recipient != nil {
-		recipient.SendMessage(response)
+		// Don't block processing further messages of the sender if the
+		// recipient is slow.
+		recipient.QueueMessage(response)
 	} else {
 		async := &events.AsyncMessage{
 			Type:    "message",

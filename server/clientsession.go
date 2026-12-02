@@ -495,6 +495,15 @@ func (s *ClientSession) AsyncEventReceived(msg *nats.Msg) {
 	s.asyncQueue.Push(msg)
 }
 
+// QueueMessage sends a message from the goroutine processing the events of
+// the session. It doesn't block, so a slow client only delays its own messages.
+// The message is never dropped.
+func (s *ClientSession) QueueMessage(message *api.ServerMessage) {
+	s.asyncQueue.Execute(func() {
+		s.SendMessage(message)
+	})
+}
+
 func (s *ClientSession) run() {
 	s.asyncQueue.Run(s.ctx.Done(), s.processAsyncNatsMessage)
 }
