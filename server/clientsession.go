@@ -977,6 +977,13 @@ func (s *ClientSession) SendMessages(messages []*api.ServerMessage) bool {
 }
 
 func (s *ClientSession) OnUpdateOffer(client sfu.Client, offer api.StringMap) {
+	// Called from the SFU, don't block it if the client is slow.
+	s.asyncQueue.Execute(func() {
+		s.processUpdateOffer(client, offer)
+	})
+}
+
+func (s *ClientSession) processUpdateOffer(client sfu.Client, offer api.StringMap) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
@@ -989,6 +996,13 @@ func (s *ClientSession) OnUpdateOffer(client sfu.Client, offer api.StringMap) {
 }
 
 func (s *ClientSession) OnIceCandidate(client sfu.Client, candidate any) {
+	// Called from the SFU, don't block it if the client is slow.
+	s.asyncQueue.Execute(func() {
+		s.processIceCandidate(client, candidate)
+	})
+}
+
+func (s *ClientSession) processIceCandidate(client sfu.Client, candidate any) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 

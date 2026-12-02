@@ -4063,6 +4063,77 @@ func TestRoomMessageSlowSession(t *testing.T) {
 	}
 }
 
+func TestSfuCandidateSlowSession(t *testing.T) {
+	t.Parallel()
+	require := require.New(t)
+	assert := assert.New(t)
+	hub, _, _, server := CreateHubForTest(t)
+
+	mcu := sfutest.NewSFU(t)
+	hub.SetMcu(mcu)
+
+	ctx, cancel := context.WithTimeout(context.Background(), testTimeout)
+	defer cancel()
+
+	client, hello := NewTestClientWithHello(ctx, t, server, hub, testDefaultUserId)
+
+	session, ok := hub.GetSessionByPublicId(hello.Hello.SessionId).(*ClientSession)
+	require.True(ok)
+
+	publisher, err := mcu.NewPublisher(ctx, session, session.PublicId(), "the-sid", sfu.StreamTypeVideo, sfu.NewPublisherSettings{}, nil)
+	require.NoError(err)
+
+	// Simulate a slow connection of the client.
+	slow := &blockingTestClient{
+		ctx:     ctx,
+		blocked: make(chan struct{}, 1),
+		release: make(chan struct{}),
+	}
+	session.mu.Lock()
+	session.publishers = map[sfu.StreamType]sfu.Publisher{
+		sfu.StreamTypeVideo: publisher,
+	}
+	slow.ClientWithSession = session.client
+	session.client = slow
+	session.mu.Unlock()
+	defer func() {
+		session.mu.Lock()
+		defer session.mu.Unlock()
+		session.client = slow.ClientWithSession
+	}()
+
+	candidate := "candidate:0 1 UDP 2122194687 192.0.2.4 61665 typ host"
+	processed := make(chan struct{})
+	go func() {
+		defer close(processed)
+		session.OnIceCandidate(publisher, candidate)
+	}()
+
+	select {
+	case <-slow.blocked:
+	case <-ctx.Done():
+		require.NoError(ctx.Err())
+	}
+
+	// The SFU is not blocked by the slow session.
+	select {
+	case <-processed:
+	case <-ctx.Done():
+		require.NoError(ctx.Err())
+	}
+
+	close(slow.release)
+	if msg, ok := client.RunUntilMessage(ctx); ok && checkMessageType(t, msg, "message") {
+		var data api.AnswerOfferMessage
+		if assert.NoError(json.Unmarshal(msg.Message.Data, &data)) {
+			assert.Equal("candidate", data.Type)
+			assert.Equal(hello.Hello.SessionId, data.From)
+			assert.Equal("the-sid", data.Sid)
+			assert.Equal(candidate, data.Payload["candidate"])
+		}
+	}
+}
+
 func TestClientMessageToSessionIdWhileDisconnected(t *testing.T) {
 	t.Parallel()
 	require := require.New(t)
