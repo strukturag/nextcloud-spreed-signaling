@@ -36,6 +36,7 @@ import (
 	"errors"
 	"fmt"
 	"hash/fnv"
+	"maps"
 	"net"
 	"net/http"
 	"net/url"
@@ -921,10 +922,18 @@ func (h *Hub) GetPublisherIdForSessionId(ctx context.Context, sessionId api.Publ
 	return nil, status.Error(codes.NotFound, "no such publisher")
 }
 
-func (h *Hub) GetDialoutSessions(roomId string, backend *talk.Backend) (result []*ClientSession) {
+// getDialoutSessions returns the current dialout sessions. The sessions must
+// not be accessed while holding the hub lock, as they might be blocked while
+// sending to a slow client.
+func (h *Hub) getDialoutSessions() []*ClientSession {
 	h.mu.RLock()
 	defer h.mu.RUnlock()
-	for session := range h.dialoutSessions {
+
+	return slices.Collect(maps.Keys(h.dialoutSessions))
+}
+
+func (h *Hub) GetDialoutSessions(roomId string, backend *talk.Backend) (result []*ClientSession) {
+	for _, session := range h.getDialoutSessions() {
 		if !backend.HasUrl(session.BackendUrl()) {
 			continue
 		}
@@ -3510,10 +3519,7 @@ func (h *Hub) GetStats() api.StringMap {
 }
 
 func (h *Hub) GetServerInfoDialout() (result []talk.BackendServerInfoDialout) {
-	h.mu.RLock()
-	defer h.mu.RUnlock()
-
-	for session := range h.dialoutSessions {
+	for _, session := range h.getDialoutSessions() {
 		dialout := talk.BackendServerInfoDialout{
 			SessionId: session.PublicId(),
 		}
