@@ -1924,6 +1924,98 @@ func TestScheduleShutdownNoClients(t *testing.T) {
 	<-proxyServer.ShutdownChannel()
 }
 
+func runUntilEvent(ctx context.Context, t *testing.T, client *ProxyTestClient, eventType string) {
+	t.Helper()
+	assert := assert.New(t)
+	for {
+		msg, err := client.RunUntilMessage(ctx)
+		if !assert.NoError(err) {
+			return
+		}
+
+		if msg.Type == "event" && msg.Event != nil && msg.Event.Type == "update-load" {
+			continue
+		}
+
+		if assert.Equal("event", msg.Type, "%+v", msg) && assert.NotNil(msg.Event, "%+v", msg) {
+			assert.Equal(eventType, msg.Event.Type, "%+v", msg)
+		}
+		return
+	}
+}
+
+func TestBroadcastSlowSession(t *testing.T) {
+	t.Parallel()
+
+	require := require.New(t)
+	proxyServer, key, server := newProxyServerForTest(t)
+
+	ctx, cancel := context.WithTimeout(context.Background(), testTimeout)
+	defer cancel()
+
+	client1 := NewProxyTestClient(ctx, t, server.URL)
+	defer client1.CloseWithBye()
+	require.NoError(client1.SendHello(key))
+	hello1, err := client1.RunUntilHello(ctx)
+	require.NoError(err)
+	_, err = client1.RunUntilLoad(ctx, 0)
+	require.NoError(err)
+
+	client2 := NewProxyTestClient(ctx, t, server.URL)
+	defer client2.CloseWithBye()
+	require.NoError(client2.SendHello(key))
+	_, err = client2.RunUntilHello(ctx)
+	require.NoError(err)
+	_, err = client2.RunUntilLoad(ctx, 0)
+	require.NoError(err)
+
+	var session1 *ProxySession
+	proxyServer.IterateSessions(func(session *ProxySession) {
+		if session.PublicId() == hello1.Hello.SessionId {
+			session1 = session
+		}
+	})
+	require.NotNil(session1)
+
+	// Simulate a slow connection of the first client, sending to it blocks.
+	session1.clientLock.Lock()
+	locked := true
+	unlock := func() {
+		if locked {
+			locked = false
+			session1.clientLock.Unlock()
+		}
+	}
+	defer unlock()
+
+	for _, eventType := range []string{"backend-disconnected", "backend-connected"} {
+		processed := make(chan struct{})
+		go func() {
+			defer close(processed)
+			switch eventType {
+			case "backend-disconnected":
+				proxyServer.onMcuDisconnected()
+			case "backend-connected":
+				proxyServer.onMcuConnected()
+			}
+		}()
+
+		// Notifying the sessions is not blocked by the slow session.
+		select {
+		case <-processed:
+		case <-ctx.Done():
+			require.NoError(ctx.Err())
+		}
+
+		runUntilEvent(ctx, t, client2, eventType)
+	}
+
+	// The slow session receives the events in order once it is no longer blocked.
+	unlock()
+	runUntilEvent(ctx, t, client1, "backend-disconnected")
+	runUntilEvent(ctx, t, client1, "backend-connected")
+}
+
 func TestScheduleShutdown(t *testing.T) {
 	t.Parallel()
 

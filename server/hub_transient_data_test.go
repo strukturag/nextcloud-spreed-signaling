@@ -31,6 +31,8 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/strukturag/nextcloud-spreed-signaling/v2/api"
+	"github.com/strukturag/nextcloud-spreed-signaling/v2/async/events"
+	"github.com/strukturag/nextcloud-spreed-signaling/v2/talk"
 )
 
 func Test_TransientMessages(t *testing.T) {
@@ -375,5 +377,98 @@ func Test_TransientSessionData(t *testing.T) {
 				checkMessageTransientSet(t, msg, sessionKey3, "baz", nil)
 			}
 		})
+	}
+}
+
+func Test_TransientDataSlowListener(t *testing.T) {
+	t.Parallel()
+	require := require.New(t)
+	hub, _, _, server := CreateHubForTest(t)
+
+	ctx, cancel := context.WithTimeout(context.Background(), testTimeout)
+	defer cancel()
+
+	client1, hello1 := NewTestClientWithHello(ctx, t, server, hub, testDefaultUserId+"1")
+	client2, hello2 := NewTestClientWithHello(ctx, t, server, hub, testDefaultUserId+"2")
+
+	roomId := "test-room"
+	roomMsg := MustSucceed2(t, client1.JoinRoom, ctx, roomId)
+	require.Equal(roomId, roomMsg.Room.RoomId)
+	roomMsg = MustSucceed2(t, client2.JoinRoom, ctx, roomId)
+	require.Equal(roomId, roomMsg.Room.RoomId)
+
+	WaitForUsersJoined(ctx, t, client1, hello1, client2, hello2)
+
+	room := hub.getRoom(roomId)
+	require.NotNil(room)
+
+	setTransientData := func(key string, value any) {
+		room.processAsyncMessage(&events.AsyncMessage{
+			Type: "room",
+			Room: &talk.BackendServerRoomRequest{
+				Type: "transient",
+				Transient: &talk.BackendRoomTransientRequest{
+					Action: talk.TransientActionSet,
+					Key:    key,
+					Value:  value,
+				},
+			},
+		})
+	}
+
+	// Both sessions are registered as listeners once they received a change.
+	setTransientData("foo", "bar")
+	if msg, ok := client1.RunUntilMessage(ctx); ok {
+		checkMessageTransientInitialOrSet(t, msg, "foo", "bar")
+	}
+	if msg, ok := client2.RunUntilMessage(ctx); ok {
+		checkMessageTransientInitialOrSet(t, msg, "foo", "bar")
+	}
+
+	session2, ok := hub.GetSessionByPublicId(hello2.Hello.SessionId).(*ClientSession)
+	require.True(ok)
+
+	// Simulate a slow connection of the second client.
+	slow := &blockingTestClient{
+		ctx:     ctx,
+		blocked: make(chan struct{}, 1),
+		release: make(chan struct{}),
+	}
+	session2.mu.Lock()
+	slow.ClientWithSession = session2.client
+	session2.client = slow
+	session2.mu.Unlock()
+	defer func() {
+		session2.mu.Lock()
+		defer session2.mu.Unlock()
+		session2.client = slow.ClientWithSession
+	}()
+
+	processed := make(chan struct{})
+	go func() {
+		defer close(processed)
+		setTransientData("foo", "baz")
+	}()
+
+	select {
+	case <-slow.blocked:
+	case <-ctx.Done():
+		require.NoError(ctx.Err())
+	}
+
+	// Processing events of the room is not blocked by the slow listener.
+	select {
+	case <-processed:
+	case <-ctx.Done():
+		require.NoError(ctx.Err())
+	}
+
+	if msg, ok := client1.RunUntilMessage(ctx); ok {
+		checkMessageTransientSet(t, msg, "foo", "baz", "bar")
+	}
+
+	close(slow.release)
+	if msg, ok := client2.RunUntilMessage(ctx); ok {
+		checkMessageTransientSet(t, msg, "foo", "baz", "bar")
 	}
 }
