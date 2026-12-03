@@ -291,6 +291,20 @@ func (p *janusSubscriber) joinRoom(ctx context.Context, stream *streamSelection,
 	defer stop()
 
 	loggedNotPublishingYet := false
+
+	// When re-joining on a new handle, the event loop for that handle is only
+	// started once joinRoom has returned, i.e. after the callback has sent the
+	// new offer. Janus in full-trickle mode often emits its local candidate
+	// before the offer. An event loop that is already running would forward
+	// that candidate to the client first, and clients that create the receiving
+	// connection from the offer then lose it.
+	var rejoinHandle *janus.Handle
+	var rejoinCloseChan chan struct{}
+	defer func() {
+		if rejoinHandle != nil {
+			go p.run(rejoinHandle, rejoinCloseChan)
+		}
+	}()
 retry:
 	join_msg := api.StringMap{
 		"request": "join",
@@ -360,7 +374,8 @@ retry:
 			p.listener.SubscriberSidUpdated(p)
 			p.closeChan = make(chan struct{}, 1)
 			p.mcu.stats.IncSubscriber(p.streamType)
-			go p.run(handle, p.closeChan)
+			// The event loop is started when joinRoom returns, see above.
+			rejoinHandle, rejoinCloseChan = handle, p.closeChan
 			p.logger.Printf("Already connected subscriber %d for %s, leaving and re-joining on handle %d", p.id, p.streamType, p.handleId.Load())
 			goto retry
 		case janus.JANUS_VIDEOROOM_ERROR_NO_SUCH_ROOM:
