@@ -1744,7 +1744,8 @@ func Test_SubscriberAlreadyJoinedAttachError(t *testing.T) {
 type trickleOrderListener struct {
 	*TestMcuListener
 
-	mu     sync.Mutex
+	mu sync.Mutex
+	// +checklocks:mu
 	events []string
 }
 

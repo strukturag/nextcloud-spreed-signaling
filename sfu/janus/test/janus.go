@@ -63,7 +63,7 @@ func (r *JanusRoom) Id() uint64 {
 type JanusHandler func(room *JanusRoom, body api.StringMap, jsep api.StringMap) (any, *janus.ErrorMsg)
 
 type JanusGateway struct {
-	t *testing.T
+	t *testing.T // +checklocksignore: Only written to from constructor.
 
 	sid atomic.Uint64
 	tid atomic.Uint64
