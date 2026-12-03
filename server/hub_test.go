@@ -2314,6 +2314,12 @@ func TestClientControlToSessionId(t *testing.T) {
 			client2, hello2 := NewTestClientWithHello(ctx, t, server2, hub2, testDefaultUserId+"2")
 			require.NotEqual(hello1.Hello.SessionId, hello2.Hello.SessionId)
 
+			// Control messages may only be sent to sessions in the same room.
+			roomId := "test-room"
+			MustSucceed2(t, client1.JoinRoom, ctx, roomId)
+			MustSucceed2(t, client2.JoinRoom, ctx, roomId)
+			WaitForUsersJoined(ctx, t, client1, hello1, client2, hello2)
+
 			// Make sure the session subscription events are processed.
 			eventstest.WaitForAsyncEventsFlushed(ctx, t, hub1.events)
 			eventstest.WaitForAsyncEventsFlushed(ctx, t, hub2.events)
@@ -2343,6 +2349,139 @@ func TestClientControlToSessionId(t *testing.T) {
 	}
 }
 
+func TestClientControlToSessionIdDifferentRoom(t *testing.T) {
+	t.Parallel()
+	for _, subtest := range clusteredTests {
+		t.Run(subtest, func(t *testing.T) {
+			t.Parallel()
+			require := require.New(t)
+			assert := assert.New(t)
+			var hub1 *Hub
+			var hub2 *Hub
+			var server1 *httptest.Server
+			var server2 *httptest.Server
+
+			if isLocalTest(t) {
+				hub1, _, _, server1 = CreateHubForTest(t)
+
+				hub2 = hub1
+				server2 = server1
+			} else {
+				hub1, hub2, server1, server2 = CreateClusteredHubsForTest(t)
+			}
+
+			ctx, cancel := context.WithTimeout(context.Background(), testTimeout)
+			defer cancel()
+
+			client1, hello1 := NewTestClientWithHello(ctx, t, server1, hub1, testDefaultUserId+"1")
+			client2, hello2 := NewTestClientWithHello(ctx, t, server2, hub2, testDefaultUserId+"2")
+			require.NotEqual(hello1.Hello.SessionId, hello2.Hello.SessionId)
+
+			MustSucceed2(t, client1.JoinRoom, ctx, "test-room-1")
+			client1.RunUntilJoined(ctx, hello1.Hello)
+			MustSucceed2(t, client2.JoinRoom, ctx, "test-room-2")
+			client2.RunUntilJoined(ctx, hello2.Hello)
+
+			session1 := hub1.GetSessionByPublicId(hello1.Hello.SessionId).(*ClientSession)
+			require.NotNil(session1, "Session %s does not exist", hello1.Hello.SessionId)
+			// Client 1 may send control messages (but only in its own room).
+			session1.SetPermissions([]api.Permission{
+				api.PERMISSION_MAY_CONTROL,
+			})
+
+			// Make sure the session subscription events are processed.
+			eventstest.WaitForAsyncEventsFlushed(ctx, t, hub1.events)
+			eventstest.WaitForAsyncEventsFlushed(ctx, t, hub2.events)
+
+			recipient2 := api.MessageClientMessageRecipient{
+				Type:      "session",
+				SessionId: hello2.Hello.SessionId,
+			}
+
+			// The control message must not be delivered to the session in the other
+			// room, the regular message must still be delivered.
+			require.NoError(client1.SendControl(recipient2, "control-from-1-to-2"))
+			data := "message-from-1-to-2"
+			require.NoError(client1.SendMessage(recipient2, data))
+
+			var payload string
+			if checkReceiveClientMessage(ctx, t, client2, "session", hello1.Hello, &payload) {
+				assert.Equal(data, payload)
+			}
+		})
+	}
+}
+
+func TestClientControlNotInRoom(t *testing.T) {
+	t.Parallel()
+	for _, subtest := range clusteredTests {
+		t.Run(subtest, func(t *testing.T) {
+			t.Parallel()
+			require := require.New(t)
+			assert := assert.New(t)
+			var hub1 *Hub
+			var hub2 *Hub
+			var server1 *httptest.Server
+			var server2 *httptest.Server
+
+			if isLocalTest(t) {
+				hub1, _, _, server1 = CreateHubForTest(t)
+
+				hub2 = hub1
+				server2 = server1
+			} else {
+				hub1, hub2, server1, server2 = CreateClusteredHubsForTest(t)
+			}
+
+			ctx, cancel := context.WithTimeout(context.Background(), testTimeout)
+			defer cancel()
+
+			client1, hello1 := NewTestClientWithHello(ctx, t, server1, hub1, testDefaultUserId+"1")
+			client2, hello2 := NewTestClientWithHello(ctx, t, server2, hub2, testDefaultUserId+"2")
+			require.NotEqual(hello1.Hello.SessionId, hello2.Hello.SessionId)
+			require.NotEqual(hello1.Hello.UserId, hello2.Hello.UserId)
+
+			MustSucceed2(t, client2.JoinRoom, ctx, "test-room")
+			client2.RunUntilJoined(ctx, hello2.Hello)
+
+			session1 := hub1.GetSessionByPublicId(hello1.Hello.SessionId).(*ClientSession)
+			require.NotNil(session1, "Session %s does not exist", hello1.Hello.SessionId)
+			// Client 1 has the control permission but is not in a room.
+			session1.SetPermissions([]api.Permission{
+				api.PERMISSION_MAY_CONTROL,
+			})
+
+			// Make sure the session subscription events are processed.
+			eventstest.WaitForAsyncEventsFlushed(ctx, t, hub1.events)
+			eventstest.WaitForAsyncEventsFlushed(ctx, t, hub2.events)
+
+			sessionRecipient := api.MessageClientMessageRecipient{
+				Type:      "session",
+				SessionId: hello2.Hello.SessionId,
+			}
+			userRecipient := api.MessageClientMessageRecipient{
+				Type:   "user",
+				UserId: hello2.Hello.UserId,
+			}
+
+			require.NoError(client1.SendControl(sessionRecipient, "control-to-session"))
+			require.NoError(client1.SendControl(userRecipient, "control-to-user"))
+			data := "message-to-user"
+			require.NoError(client1.SendMessage(userRecipient, data))
+
+			var payload string
+			if checkReceiveClientMessage(ctx, t, client2, "user", hello1.Hello, &payload) {
+				assert.Equal(data, payload)
+			}
+
+			ctx2, cancel2 := context.WithTimeout(ctx, 100*time.Millisecond)
+			defer cancel2()
+
+			client2.RunUntilErrorIs(ctx2, context.DeadlineExceeded)
+		})
+	}
+}
+
 func TestClientControlMissingPermissions(t *testing.T) {
 	t.Parallel()
 	require := require.New(t)
@@ -2355,6 +2494,11 @@ func TestClientControlMissingPermissions(t *testing.T) {
 	client1, hello1 := NewTestClientWithHello(ctx, t, server, hub, testDefaultUserId+"1")
 	client2, hello2 := NewTestClientWithHello(ctx, t, server, hub, testDefaultUserId+"2")
 	require.NotEqual(hello1.Hello.SessionId, hello2.Hello.SessionId)
+
+	roomId := "test-room"
+	MustSucceed2(t, client1.JoinRoom, ctx, roomId)
+	MustSucceed2(t, client2.JoinRoom, ctx, roomId)
+	WaitForUsersJoined(ctx, t, client1, hello1, client2, hello2)
 
 	session1 := hub.GetSessionByPublicId(hello1.Hello.SessionId).(*ClientSession)
 	require.NotNil(session1, "Session %s does not exist", hello1.Hello.SessionId)
@@ -2438,39 +2582,241 @@ func TestClientMessageToUserId(t *testing.T) {
 
 func TestClientControlToUserId(t *testing.T) {
 	t.Parallel()
-	require := require.New(t)
-	assert := assert.New(t)
-	hub, _, _, server := CreateHubForTest(t)
+	for _, subtest := range clusteredTests {
+		t.Run(subtest, func(t *testing.T) {
+			t.Parallel()
+			require := require.New(t)
+			assert := assert.New(t)
+			var hub1 *Hub
+			var hub2 *Hub
+			var server1 *httptest.Server
+			var server2 *httptest.Server
 
-	ctx, cancel := context.WithTimeout(context.Background(), testTimeout)
-	defer cancel()
+			if isLocalTest(t) {
+				hub1, _, _, server1 = CreateHubForTest(t)
 
-	client1, hello1 := NewTestClientWithHello(ctx, t, server, hub, testDefaultUserId+"1")
-	client2, hello2 := NewTestClientWithHello(ctx, t, server, hub, testDefaultUserId+"2")
-	require.NotEqual(hello1.Hello.SessionId, hello2.Hello.SessionId)
-	require.NotEqual(hello1.Hello.UserId, hello2.Hello.UserId)
+				hub2 = hub1
+				server2 = server1
+			} else {
+				hub1, hub2, server1, server2 = CreateClusteredHubsForTest(t)
+			}
 
-	recipient1 := api.MessageClientMessageRecipient{
-		Type:   "user",
-		UserId: hello1.Hello.UserId,
+			ctx, cancel := context.WithTimeout(context.Background(), testTimeout)
+			defer cancel()
+
+			client1, hello1 := NewTestClientWithHello(ctx, t, server1, hub1, testDefaultUserId+"1")
+			client2, hello2 := NewTestClientWithHello(ctx, t, server2, hub2, testDefaultUserId+"2")
+			require.NotEqual(hello1.Hello.SessionId, hello2.Hello.SessionId)
+			require.NotEqual(hello1.Hello.UserId, hello2.Hello.UserId)
+
+			// Control messages may only be sent to sessions in the same room.
+			roomId := "test-room"
+			MustSucceed2(t, client1.JoinRoom, ctx, roomId)
+			MustSucceed2(t, client2.JoinRoom, ctx, roomId)
+			WaitForUsersJoined(ctx, t, client1, hello1, client2, hello2)
+
+			recipient1 := api.MessageClientMessageRecipient{
+				Type:   "user",
+				UserId: hello1.Hello.UserId,
+			}
+			recipient2 := api.MessageClientMessageRecipient{
+				Type:   "user",
+				UserId: hello2.Hello.UserId,
+			}
+
+			data1 := "from-1-to-2"
+			client1.SendControl(recipient2, data1) // nolint
+			data2 := "from-2-to-1"
+			client2.SendControl(recipient1, data2) // nolint
+
+			var payload string
+			if checkReceiveClientControl(ctx, t, client1, "user", hello2.Hello, &payload) {
+				assert.Equal(data2, payload)
+			}
+
+			if checkReceiveClientControl(ctx, t, client2, "user", hello1.Hello, &payload) {
+				assert.Equal(data1, payload)
+			}
+		})
 	}
-	recipient2 := api.MessageClientMessageRecipient{
-		Type:   "user",
-		UserId: hello2.Hello.UserId,
+}
+
+func TestClientControlToUserIdDifferentRoom(t *testing.T) {
+	t.Parallel()
+	for _, subtest := range clusteredTests {
+		t.Run(subtest, func(t *testing.T) {
+			t.Parallel()
+			require := require.New(t)
+			assert := assert.New(t)
+			var hub1 *Hub
+			var hub2 *Hub
+			var server1 *httptest.Server
+			var server2 *httptest.Server
+
+			if isLocalTest(t) {
+				hub1, _, _, server1 = CreateHubForTest(t)
+
+				hub2 = hub1
+				server2 = server1
+			} else {
+				hub1, hub2, server1, server2 = CreateClusteredHubsForTest(t)
+			}
+
+			ctx, cancel := context.WithTimeout(context.Background(), testTimeout)
+			defer cancel()
+
+			// User 1 is a moderator in room 1.
+			client1, hello1 := NewTestClientWithHello(ctx, t, server1, hub1, testDefaultUserId+"1")
+			// User 2 has one session in room 2 and one in room 1.
+			client2a, hello2a := NewTestClientWithHello(ctx, t, server2, hub2, testDefaultUserId+"2")
+			client2b, hello2b := NewTestClientWithHello(ctx, t, server1, hub1, testDefaultUserId+"2")
+			require.NotEqual(hello1.Hello.UserId, hello2a.Hello.UserId)
+			require.Equal(hello2a.Hello.UserId, hello2b.Hello.UserId)
+
+			MustSucceed2(t, client2a.JoinRoom, ctx, "test-room-2")
+			client2a.RunUntilJoined(ctx, hello2a.Hello)
+
+			roomId := "test-room-1"
+			MustSucceed2(t, client1.JoinRoom, ctx, roomId)
+			MustSucceed2(t, client2b.JoinRoom, ctx, roomId)
+			WaitForUsersJoined(ctx, t, client1, hello1, client2b, hello2b)
+
+			session1 := hub1.GetSessionByPublicId(hello1.Hello.SessionId).(*ClientSession)
+			require.NotNil(session1, "Session %s does not exist", hello1.Hello.SessionId)
+			session1.SetPermissions([]api.Permission{
+				api.PERMISSION_MAY_CONTROL,
+			})
+
+			// Make sure the session subscription events are processed.
+			eventstest.WaitForAsyncEventsFlushed(ctx, t, hub1.events)
+			eventstest.WaitForAsyncEventsFlushed(ctx, t, hub2.events)
+
+			recipient := api.MessageClientMessageRecipient{
+				Type:   "user",
+				UserId: hello2a.Hello.UserId,
+			}
+
+			control := "control-from-1-to-2"
+			require.NoError(client1.SendControl(recipient, control))
+			data := "message-from-1-to-2"
+			require.NoError(client1.SendMessage(recipient, data))
+
+			// The session in the other room only receives the regular message.
+			var payload string
+			if checkReceiveClientMessage(ctx, t, client2a, "user", hello1.Hello, &payload) {
+				assert.Equal(data, payload)
+			}
+
+			// The session in the same room receives both messages.
+			if checkReceiveClientControl(ctx, t, client2b, "user", hello1.Hello, &payload) {
+				assert.Equal(control, payload)
+			}
+			if checkReceiveClientMessage(ctx, t, client2b, "user", hello1.Hello, &payload) {
+				assert.Equal(data, payload)
+			}
+		})
 	}
+}
 
-	data1 := "from-1-to-2"
-	client1.SendControl(recipient2, data1) // nolint
-	data2 := "from-2-to-1"
-	client2.SendControl(recipient1, data2) // nolint
+func TestClientControlToVirtualSessionDifferentRoom(t *testing.T) {
+	t.Parallel()
+	for _, subtest := range clusteredTests {
+		t.Run(subtest, func(t *testing.T) {
+			t.Parallel()
+			require := require.New(t)
+			assert := assert.New(t)
+			var hub1 *Hub
+			var hub2 *Hub
+			var server1 *httptest.Server
+			var server2 *httptest.Server
+			if isLocalTest(t) {
+				hub1, _, _, server1 = CreateHubForTest(t)
 
-	var payload string
-	if checkReceiveClientControl(ctx, t, client1, "user", hello2.Hello, &payload) {
-		assert.Equal(data2, payload)
-	}
+				hub2 = hub1
+				server2 = server1
+			} else {
+				hub1, hub2, server1, server2 = CreateClusteredHubsForTest(t)
+			}
 
-	if checkReceiveClientControl(ctx, t, client2, "user", hello1.Hello, &payload) {
-		assert.Equal(data1, payload)
+			ctx, cancel := context.WithTimeout(context.Background(), testTimeout)
+			defer cancel()
+
+			client1, hello1 := NewTestClientWithHello(ctx, t, server1, hub1, testDefaultUserId)
+			MustSucceed2(t, client1.JoinRoom, ctx, "test-room-1")
+			client1.RunUntilJoined(ctx, hello1.Hello)
+
+			session1 := hub1.GetSessionByPublicId(hello1.Hello.SessionId).(*ClientSession)
+			require.NotNil(session1, "Session %s does not exist", hello1.Hello.SessionId)
+			session1.SetPermissions([]api.Permission{
+				api.PERMISSION_MAY_CONTROL,
+			})
+
+			client2 := NewTestClient(t, server2, hub2)
+			defer client2.CloseWithBye()
+
+			require.NoError(client2.SendHelloInternal())
+
+			hello2 := MustSucceed1(t, client2.RunUntilHello, ctx)
+			session2 := hub2.GetSessionByPublicId(hello2.Hello.SessionId).(*ClientSession)
+			require.NotNil(session2, "Session %s does not exist", hello2.Hello.SessionId)
+
+			roomId := "test-room-2"
+			MustSucceed2(t, client2.JoinRoom, ctx, roomId)
+
+			require.NoError(client2.SendInternalAddSession(&api.AddSessionInternalClientMessage{
+				CommonSessionInternalClientMessage: api.CommonSessionInternalClientMessage{
+					SessionId: "virtual-session-id",
+					RoomId:    roomId,
+				},
+				UserId: "virtual-user-id",
+			}))
+
+			virtualSessions := session2.GetVirtualSessions()
+			for len(virtualSessions) == 0 {
+				time.Sleep(time.Millisecond)
+				virtualSessions = session2.GetVirtualSessions()
+			}
+			virtualSession := virtualSessions[0]
+			for virtualSession.GetRoom() == nil {
+				time.Sleep(time.Millisecond)
+			}
+
+			// Make sure the session subscription events are processed.
+			eventstest.WaitForAsyncEventsFlushed(ctx, t, hub1.events)
+			eventstest.WaitForAsyncEventsFlushed(ctx, t, hub2.events)
+
+			virtualRecipient := api.MessageClientMessageRecipient{
+				Type:      "session",
+				SessionId: virtualSession.PublicId(),
+			}
+
+			// The control message to the virtual session in the other room must
+			// not be delivered, the regular message must still be delivered.
+			require.NoError(client1.SendControl(virtualRecipient, "control-to-virtual"))
+			data := "message-to-virtual"
+			require.NoError(client1.SendMessage(virtualRecipient, data))
+
+			// Skip events of the room the internal client joined.
+			for {
+				msg, ok := client2.RunUntilMessage(ctx)
+				if !ok {
+					return
+				}
+
+				if msg.Type == "event" {
+					continue
+				}
+
+				if checkMessageType(t, msg, "message") &&
+					checkMessageSender(t, hub2, msg.Message.Sender, "session", hello1.Hello) {
+					var payload string
+					if assert.NoError(json.Unmarshal(msg.Message.Data, &payload)) {
+						assert.Equal(data, payload)
+					}
+				}
+				break
+			}
+		})
 	}
 }
 

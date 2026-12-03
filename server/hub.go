@@ -2772,10 +2772,54 @@ func isAllowedToControl(session Session) bool {
 	return false
 }
 
+// getControlRoomRestriction returns the room that receivers of control
+// messages from the given session must be in. Returns "nil, true" if the
+// session may send control messages to any session (e.g. internal clients)
+// and "nil, false" if the session may not send control messages at all.
+func getControlRoomRestriction(session Session) (*events.AsyncRoomRestriction, bool) {
+	if session.ClientType() == api.HelloClientTypeInternal {
+		// Internal clients are allowed to send control messages to any session.
+		return nil, true
+	}
+
+	// The permission to send control messages is only valid for the room the
+	// session is currently in.
+	room := session.GetRoom()
+	if room == nil {
+		return nil, false
+	}
+
+	return &events.AsyncRoomRestriction{
+		RoomId:    room.Id(),
+		BackendId: room.Backend().Id(),
+	}, true
+}
+
+// isSessionInRestrictedRoom checks if the given session is in the room of the
+// restriction (if any).
+func isSessionInRestrictedRoom(session Session, restriction *events.AsyncRoomRestriction) bool {
+	if restriction == nil {
+		return true
+	}
+
+	room := session.GetRoom()
+	if room == nil || room.Id() != restriction.RoomId {
+		return false
+	}
+
+	return room.Backend().Id() == restriction.BackendId
+}
+
 func (h *Hub) processControlMsg(session Session, message *api.ClientMessage) {
 	msg := message.Control
 	if !isAllowedToControl(session) {
 		h.logger.Printf("Ignore control message %+v from %s", msg, session.PublicId())
+		return
+	}
+
+	restriction, ok := getControlRoomRestriction(session)
+	if !ok {
+		h.logger.Printf("Ignore control message %+v from %s which is not in a room", msg, session.PublicId())
 		return
 	}
 
@@ -2798,6 +2842,12 @@ func (h *Hub) processControlMsg(session Session, message *api.ClientMessage) {
 			h.mu.RLock()
 			sess, found := h.sessions[data.Sid]
 			if found && sess.PublicId() == msg.Recipient.SessionId {
+				if !isSessionInRestrictedRoom(sess, restriction) {
+					h.mu.RUnlock()
+					h.logger.Printf("Ignore control message %+v from %s to session in different room", msg, session.PublicId())
+					return
+				}
+
 				if sess, ok := sess.(*ClientSession); ok {
 					recipient = sess
 				}
@@ -2863,8 +2913,9 @@ func (h *Hub) processControlMsg(session Session, message *api.ClientMessage) {
 		recipient.SendMessage(response)
 	} else {
 		async := &events.AsyncMessage{
-			Type:    "message",
-			Message: response,
+			Type:           "message",
+			Message:        response,
+			RestrictToRoom: restriction,
 		}
 		var err error
 		switch msg.Recipient.Type {
