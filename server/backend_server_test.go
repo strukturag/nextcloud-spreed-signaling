@@ -2831,3 +2831,125 @@ func TestBackendServer_ParticipantsUpdateRaceAcrossCluster(t *testing.T) {
 		})
 	}
 }
+
+// Room request types whose type-specific object is dereferenced while the
+// request is processed.
+var roomRequestTypesWithObject = []string{
+	"invite",
+	"disinvite",
+	"update",
+	"incall",
+	"participants",
+	"message",
+	"switchto",
+	"dialout",
+}
+
+func TestBackendServer_RoomRequestMissingObject(t *testing.T) {
+	t.Parallel()
+	_, _, _, _, _, server := CreateBackendServerForTest(t)
+
+	for _, requestType := range roomRequestTypesWithObject {
+		for _, body := range []string{
+			fmt.Sprintf(`{"type":%q}`, requestType),
+			fmt.Sprintf(`{"type":%q,%q:null}`, requestType, requestType),
+		} {
+			t.Run(body, func(t *testing.T) {
+				t.Parallel()
+				assert := assert.New(t)
+				// Dialout requires a numeric room id.
+				res, err := performBackendRequest(server.URL+"/api/v1/room/12345", []byte(body))
+				// Before the fix the handler panicked, net/http recovered and
+				// dropped the connection, so the client got an error here.
+				require.NoError(t, err)
+				defer res.Body.Close()
+				data, err := io.ReadAll(res.Body)
+				assert.NoError(err)
+				assert.Equal(http.StatusBadRequest, res.StatusCode, "unexpected response %s", string(data))
+			})
+		}
+	}
+}
+
+func TestBackendServer_RoomUpdateMissingObjectLiveRoom(t *testing.T) {
+	t.Parallel()
+	require := require.New(t)
+	assert := assert.New(t)
+	_, _, _, hub, _, server := CreateBackendServerForTest(t)
+
+	u, err := url.Parse(server.URL)
+	require.NoError(err)
+	backend := hub.backend.GetBackend(u)
+	require.NotNil(backend)
+
+	roomId := "liveroom"
+	properties := json.RawMessage(`{"foo":"bar"}`)
+	room, err := hub.CreateRoom(roomId, properties, backend)
+	require.NoError(err)
+	defer room.Close()
+
+	// Before the fix, the request was published to the room before the handler
+	// panicked, and the room's event processing then dereferenced the missing
+	// "update" object without any recover, which crashed the whole process.
+	res, err := performBackendRequest(server.URL+"/api/v1/room/"+roomId, []byte(`{"type":"update"}`))
+	require.NoError(err)
+	defer res.Body.Close()
+	data, err := io.ReadAll(res.Body)
+	assert.NoError(err)
+	assert.Equal(http.StatusBadRequest, res.StatusCode, "unexpected response %s", string(data))
+
+	// A valid update is still processed afterwards.
+	newProperties := json.RawMessage(`{"foo":"baz"}`)
+	msg := &talk.BackendServerRoomRequest{
+		Type: "update",
+		Update: &talk.BackendRoomUpdateRequest{
+			Properties: newProperties,
+		},
+	}
+	body, err := json.Marshal(msg)
+	require.NoError(err)
+	res2, err := performBackendRequest(server.URL+"/api/v1/room/"+roomId, body)
+	require.NoError(err)
+	defer res2.Body.Close()
+	data, err = io.ReadAll(res2.Body)
+	assert.NoError(err)
+	require.Equal(http.StatusOK, res2.StatusCode, "unexpected response %s", string(data))
+
+	assert.Eventually(func() bool {
+		return string(room.Properties()) == string(newProperties)
+	}, testTimeout, 10*time.Millisecond)
+}
+
+// Requests can also reach a room without passing the backend handler, e.g.
+// through NATS from another signaling server. They must not crash the process
+// either.
+func TestRoom_ProcessAsyncMessageMissingObject(t *testing.T) {
+	t.Parallel()
+	require := require.New(t)
+	assert := assert.New(t)
+	_, _, _, hub, _, server := CreateBackendServerForTest(t)
+
+	u, err := url.Parse(server.URL)
+	require.NoError(err)
+	backend := hub.backend.GetBackend(u)
+	require.NotNil(backend)
+
+	properties := json.RawMessage(`{"foo":"bar"}`)
+	room, err := hub.CreateRoom("asyncroom", properties, backend)
+	require.NoError(err)
+	defer room.Close()
+
+	room.processAsyncMessage(&events.AsyncMessage{Type: "room"})
+	room.processAsyncMessage(&events.AsyncMessage{Type: "asyncroom"})
+	for _, requestType := range append(roomRequestTypesWithObject, "transient") {
+		room.processAsyncMessage(&events.AsyncMessage{
+			Type: "room",
+			Room: &talk.BackendServerRoomRequest{
+				Type: requestType,
+			},
+		})
+	}
+
+	assert.False(room.IsClosed())
+	assert.Equal(string(properties), string(room.Properties()))
+}

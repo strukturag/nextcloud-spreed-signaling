@@ -563,8 +563,16 @@ func (r *Room) processAsyncMessage(message *events.AsyncMessage) {
 
 	switch message.Type {
 	case "room":
+		if message.Room == nil {
+			r.logger.Printf("Ignore backend room request without payload in %s", r.id)
+			return
+		}
 		r.processBackendRoomRequestRoom(message.Room)
 	case "asyncroom":
+		if message.AsyncRoom == nil {
+			r.logger.Printf("Ignore async room request without payload in %s", r.id)
+			return
+		}
 		r.processBackendRoomRequestAsyncRoom(message.AsyncRoom)
 	default:
 		r.logger.Printf("Unsupported backend room request with type %s in %s: %+v", message.Type, r.id, message)
@@ -572,6 +580,13 @@ func (r *Room) processAsyncMessage(message *events.AsyncMessage) {
 }
 
 func (r *Room) processBackendRoomRequestRoom(message *talk.BackendServerRoomRequest) {
+	// Requests can also arrive from other signaling servers (e.g. through NATS)
+	// without passing the backend handler that validates them.
+	if err := message.CheckValid(); err != nil {
+		r.logger.Printf("Ignore invalid backend room request with type %s in %s: %s", message.Type, r.Id(), err)
+		return
+	}
+
 	message.RoomId = r.Id()
 	message.Backend = r.Backend()
 	switch message.Type {

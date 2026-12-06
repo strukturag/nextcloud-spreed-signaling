@@ -1005,6 +1005,12 @@ func (b *BackendServer) roomHandler(ctx context.Context, w http.ResponseWriter, 
 		return
 	}
 
+	if err := request.CheckValid(); err != nil {
+		b.logger.Printf("Invalid %s request for room %s: %s", request.Type, roomid, err)
+		http.Error(w, "Invalid request: "+err.Error(), http.StatusBadRequest)
+		return
+	}
+
 	request.ReceivedTime = time.Now().UnixNano()
 
 	var response any
