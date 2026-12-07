@@ -850,6 +850,64 @@ func TestErrorMessages(t *testing.T) {
 	assert.Equal("test-error", err2.Error.Error(), "%+v", err2)
 }
 
+func TestServerMessageCheckValid(t *testing.T) {
+	t.Parallel()
+
+	assert := assert.New(t)
+	testcases := []struct {
+		message *ServerMessage
+		reason  string
+	}{
+		{&ServerMessage{}, "type missing"},
+		{&ServerMessage{Type: "error"}, "error missing"},
+		{&ServerMessage{Type: "error", Error: NewError("code", "message")}, ""},
+		{&ServerMessage{Type: "welcome"}, "welcome missing"},
+		{&ServerMessage{Type: "welcome", Welcome: &WelcomeServerMessage{}}, ""},
+		{&ServerMessage{Type: "hello"}, "hello missing"},
+		{&ServerMessage{Type: "hello", Hello: &HelloServerMessage{}}, ""},
+		{&ServerMessage{Type: "room"}, "room missing"},
+		{&ServerMessage{Type: "room", Room: &RoomServerMessage{}}, ""},
+		{&ServerMessage{Type: "message"}, "message missing"},
+		{&ServerMessage{Type: "message", Message: &MessageServerMessage{}}, ""},
+		{&ServerMessage{Type: "control"}, "control missing"},
+		{&ServerMessage{Type: "control", Control: &ControlServerMessage{}}, ""},
+		{&ServerMessage{Type: "transient"}, "transient missing"},
+		{&ServerMessage{Type: "transient", TransientData: &TransientDataServerMessage{}}, ""},
+		{&ServerMessage{Type: "internal"}, "internal missing"},
+		{&ServerMessage{Type: "internal", Internal: &InternalServerMessage{}}, ""},
+		{&ServerMessage{Type: "event"}, "event missing"},
+		{&ServerMessage{Type: "event", Event: &EventServerMessage{}}, ""},
+		{&ServerMessage{Type: "event", Event: &EventServerMessage{Target: "participants", Type: "update"}}, "update missing"},
+		{&ServerMessage{Type: "event", Event: &EventServerMessage{Target: "participants", Type: "update", Update: &RoomEventServerMessage{}}}, ""},
+		{&ServerMessage{Type: "event", Event: &EventServerMessage{Target: "participants", Type: "flags"}}, "flags missing"},
+		{&ServerMessage{Type: "event", Event: &EventServerMessage{Target: "participants", Type: "flags", Flags: &RoomFlagsServerMessage{}}}, ""},
+		{&ServerMessage{Type: "event", Event: &EventServerMessage{Target: "participants", Type: "message"}}, "message missing"},
+		{&ServerMessage{Type: "event", Event: &EventServerMessage{Target: "participants", Type: "message", Message: &RoomEventMessage{}}}, ""},
+		{&ServerMessage{Type: "event", Event: &EventServerMessage{Target: "room", Type: "join"}}, ""},
+		{&ServerMessage{Type: "event", Event: &EventServerMessage{Target: "room", Type: "message"}}, "message missing"},
+		{&ServerMessage{Type: "event", Event: &EventServerMessage{Target: "room", Type: "message", Message: &RoomEventMessage{}}}, ""},
+		{&ServerMessage{Type: "event", Event: &EventServerMessage{Target: "room", Type: "switchto"}}, "switchto missing"},
+		{&ServerMessage{Type: "event", Event: &EventServerMessage{Target: "room", Type: "switchto", SwitchTo: &EventServerMessageSwitchTo{}}}, ""},
+		{&ServerMessage{Type: "event", Event: &EventServerMessage{Target: "roomlist", Type: "invite"}}, "invite missing"},
+		{&ServerMessage{Type: "event", Event: &EventServerMessage{Target: "roomlist", Type: "invite", Invite: &RoomEventServerMessage{}}}, ""},
+		{&ServerMessage{Type: "event", Event: &EventServerMessage{Target: "roomlist", Type: "disinvite"}}, "disinvite missing"},
+		{&ServerMessage{Type: "event", Event: &EventServerMessage{Target: "roomlist", Type: "disinvite", Disinvite: &RoomDisinviteEventServerMessage{}}}, ""},
+		{&ServerMessage{Type: "event", Event: &EventServerMessage{Target: "roomlist", Type: "update"}}, "update missing"},
+		{&ServerMessage{Type: "event", Event: &EventServerMessage{Target: "roomlist", Type: "update", Update: &RoomEventServerMessage{}}}, ""},
+		// Unknown types are ignored.
+		{&ServerMessage{Type: "unknown"}, ""},
+	}
+
+	for idx, tc := range testcases {
+		err := tc.message.CheckValid()
+		if tc.reason == "" {
+			assert.NoError(err, "failed for testcase %d: %+v", idx, tc.message)
+		} else {
+			assert.ErrorContains(err, tc.reason, "failed for testcase %d: %+v", idx, tc.message)
+		}
+	}
+}
+
 func TestIsChatRefresh(t *testing.T) {
 	t.Parallel()
 	var msg ServerMessage

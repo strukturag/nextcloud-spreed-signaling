@@ -151,6 +151,16 @@ func TestValidate(t *testing.T) {
 				Type: "command",
 				Command: &CommandClientMessage{
 					Type:       "create-publisher",
+					StreamType: "\xff",
+				},
+			},
+			"invalid stream type",
+		},
+		{
+			&ClientMessage{
+				Type: "command",
+				Command: &CommandClientMessage{
+					Type:       "create-publisher",
 					StreamType: sfu.StreamTypeVideo,
 				},
 			},
@@ -174,6 +184,17 @@ func TestValidate(t *testing.T) {
 				},
 			},
 			"stream type missing",
+		},
+		{
+			&ClientMessage{
+				Type: "command",
+				Command: &CommandClientMessage{
+					Type:        "create-subscriber",
+					PublisherId: "foo",
+					StreamType:  "invalid",
+				},
+			},
+			"invalid stream type",
 		},
 		{
 			&ClientMessage{
@@ -425,6 +446,41 @@ func TestValidate(t *testing.T) {
 			},
 			"",
 		},
+	}
+
+	for idx, tc := range testcases {
+		err := tc.message.CheckValid()
+		if tc.reason == "" {
+			assert.NoError(err, "failed for testcase %d: %+v", idx, tc.message)
+		} else {
+			assert.ErrorContains(err, tc.reason, "failed for testcase %d: %+v", idx, tc.message)
+		}
+	}
+}
+
+func TestServerMessageCheckValid(t *testing.T) {
+	t.Parallel()
+
+	assert := assert.New(t)
+	testcases := []struct {
+		message *ServerMessage
+		reason  string
+	}{
+		{&ServerMessage{}, "type missing"},
+		{&ServerMessage{Type: "error"}, "error missing"},
+		{&ServerMessage{Type: "error", Error: api.NewError("code", "message")}, ""},
+		{&ServerMessage{Type: "hello"}, "hello missing"},
+		{&ServerMessage{Type: "hello", Hello: &HelloServerMessage{}}, ""},
+		{&ServerMessage{Type: "bye"}, "bye missing"},
+		{&ServerMessage{Type: "bye", Bye: &ByeServerMessage{}}, ""},
+		{&ServerMessage{Type: "command"}, "command missing"},
+		{&ServerMessage{Type: "command", Command: &CommandServerMessage{}}, ""},
+		{&ServerMessage{Type: "payload"}, "payload missing"},
+		{&ServerMessage{Type: "payload", Payload: &PayloadServerMessage{}}, ""},
+		{&ServerMessage{Type: "event"}, "event missing"},
+		{&ServerMessage{Type: "event", Event: &EventServerMessage{}}, ""},
+		// Unknown types are ignored.
+		{&ServerMessage{Type: "unknown"}, ""},
 	}
 
 	for idx, tc := range testcases {

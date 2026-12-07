@@ -94,6 +94,54 @@ var (
 	})
 )
 
+// getCommandTypeLabel returns the label to use for the given command type.
+// Only known types are used directly to prevent clients from creating
+// arbitrary (or invalid) label values.
+func getCommandTypeLabel(commandType string) string {
+	switch commandType {
+	case "create-publisher":
+		fallthrough
+	case "create-subscriber":
+		fallthrough
+	case "delete-publisher":
+		fallthrough
+	case "delete-subscriber":
+		fallthrough
+	case "publish-remote":
+		fallthrough
+	case "unpublish-remote":
+		fallthrough
+	case "get-publisher-streams":
+		return commandType
+	default:
+		return "unknown"
+	}
+}
+
+// getPayloadTypeLabel returns the label to use for the given payload type.
+// Only known types are used directly to prevent clients from creating
+// arbitrary (or invalid) label values.
+func getPayloadTypeLabel(payloadType string) string {
+	switch payloadType {
+	case "offer":
+		fallthrough
+	case "answer":
+		fallthrough
+	case "selectStream":
+		fallthrough
+	case "candidate":
+		fallthrough
+	case "endOfCandidates":
+		fallthrough
+	case "requestoffer":
+		fallthrough
+	case "sendoffer":
+		return payloadType
+	default:
+		return "unknown"
+	}
+}
+
 func init() {
 	prometheus.MustRegister(statsSessionsCurrent)
 	prometheus.MustRegister(statsSessionsTotal)

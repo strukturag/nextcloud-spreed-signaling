@@ -81,6 +81,9 @@ const (
 	defaultProxyTimeoutSeconds = 2
 
 	rttLogDuration = 500 * time.Millisecond
+
+	// Maximum size of messages received from a proxy (e.g. SDP payloads).
+	maxProxyMessageSize = 1024 * 1024
 )
 
 type ContinentsMap map[geoip.Continent][]geoip.Continent
@@ -622,6 +625,7 @@ func (c *proxyConnection) readPump() {
 	conn := c.conn
 	c.mu.Unlock()
 
+	conn.SetReadLimit(maxProxyMessageSize)
 	conn.SetPongHandler(func(msg string) error {
 		now := time.Now()
 		conn.SetReadDeadline(now.Add(c.timeouts.ReadWait())) // nolint
@@ -656,6 +660,11 @@ func (c *proxyConnection) readPump() {
 		var msg proxy.ServerMessage
 		if err := json.Unmarshal(message, &msg); err != nil {
 			c.logger.Printf("Error unmarshaling %s from %s: %s", string(message), c, err)
+			continue
+		}
+
+		if err := msg.CheckValid(); err != nil {
+			c.logger.Printf("Invalid message %s from %s: %s", string(message), c, err)
 			continue
 		}
 
@@ -1290,6 +1299,9 @@ func (c *proxyConnection) deferredDeletePublisher(id api.PublicSessionId, stream
 	if response.Type == "error" {
 		c.logger.Printf("Publisher for %s was not created at %s: %s", id, c, response.Error)
 		return
+	} else if response.Command == nil {
+		c.logger.Printf("Received unsupported response %+v for publisher of %s from %s", response, id, c)
+		return
 	}
 
 	proxyId := response.Command.Id
@@ -1340,6 +1352,8 @@ func (c *proxyConnection) newPublisher(ctx context.Context, listener sfu.Listene
 		return nil, err
 	} else if response.Type == "error" {
 		return nil, fmt.Errorf("error creating %s publisher for %s on %s: %+v", streamType, id, c, response.Error)
+	} else if response.Command == nil {
+		return nil, fmt.Errorf("unsupported response creating %s publisher for %s on %s: %+v", streamType, id, c, response)
 	}
 
 	proxyId := response.Command.Id
@@ -1357,6 +1371,9 @@ func (c *proxyConnection) newPublisher(ctx context.Context, listener sfu.Listene
 func (c *proxyConnection) deferredDeleteSubscriber(publisherSessionId api.PublicSessionId, streamType sfu.StreamType, publisherConn *proxyConnection, response *proxy.ServerMessage) {
 	if response.Type == "error" {
 		c.logger.Printf("Subscriber for %s was not created at %s: %s", publisherSessionId, c, response.Error)
+		return
+	} else if response.Command == nil {
+		c.logger.Printf("Received unsupported response %+v for subscriber of %s from %s", response, publisherSessionId, c)
 		return
 	}
 
@@ -1417,6 +1434,8 @@ func (c *proxyConnection) newSubscriber(ctx context.Context, listener sfu.Listen
 		return nil, err
 	} else if response.Type == "error" {
 		return nil, fmt.Errorf("error creating %s subscriber for %s on %s: %+v", streamType, publisherSessionId, c, response.Error)
+	} else if response.Command == nil {
+		return nil, fmt.Errorf("unsupported response creating %s subscriber for %s on %s: %+v", streamType, publisherSessionId, c, response)
 	}
 
 	proxyId := response.Command.Id
@@ -1464,6 +1483,8 @@ func (c *proxyConnection) newRemoteSubscriber(ctx context.Context, listener sfu.
 		return nil, err
 	} else if response.Type == "error" {
 		return nil, fmt.Errorf("error creating remote %s subscriber for %s on %s (forwarded to %s): %+v", streamType, publisherSessionId, c, publisherConn, response.Error)
+	} else if response.Command == nil {
+		return nil, fmt.Errorf("unsupported response creating remote %s subscriber for %s on %s (forwarded to %s): %+v", streamType, publisherSessionId, c, publisherConn, response)
 	}
 
 	proxyId := response.Command.Id

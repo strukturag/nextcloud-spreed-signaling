@@ -1322,7 +1322,7 @@ func (h *Hub) processMessage(client ClientWithSession, data []byte) {
 		return
 	}
 
-	statsMessagesTotal.WithLabelValues(message.Type).Inc()
+	statsMessagesTotal.WithLabelValues(getMessageTypeLabel(message.Type)).Inc()
 
 	session := client.GetSession()
 	if session == nil {
