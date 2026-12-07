@@ -317,13 +317,22 @@ func (s *VirtualSession) processAsyncMessage(message *events.AsyncMessage) {
 				message.Message.Message.Recipient != nil &&
 				message.Message.Message.Recipient.Type == "session" &&
 				message.Message.Message.Recipient.SessionId == s.PublicId() {
+				if !isMessageRecipientAllowed(s, message.RestrictToRoom) {
+					// Messages are only allowed to sessions in the same room.
+					return
+				}
+
 				// The client should see his session id as recipient.
 				message.Message.Message.Recipient = &api.MessageClientMessageRecipient{
 					Type:      "session",
 					SessionId: s.SessionId(),
 					UserId:    s.UserId(),
 				}
-				s.session.processAsyncMessage(message)
+				// The room restriction was checked for the virtual session, the
+				// client session of the virtual session is not in the room.
+				forward := *message
+				forward.RestrictToRoom = nil
+				s.session.processAsyncMessage(&forward)
 			}
 		case "event":
 			evt := message.Message.Event

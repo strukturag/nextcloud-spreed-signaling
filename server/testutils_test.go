@@ -39,6 +39,23 @@ func WaitForUsersJoined(ctx context.Context, t *testing.T, client1 *TestClient, 
 	client2.RunUntilJoined(ctx, hello1.Hello, hello2.Hello)
 }
 
+// JoinRoomAndWaitForUsers joins all clients to the given room and waits until
+// every client received the "joined" events of all clients.
+func JoinRoomAndWaitForUsers(ctx context.Context, t *testing.T, roomId string, clients []*TestClient, hellos []*api.ServerMessage) {
+	t.Helper()
+	for _, client := range clients {
+		MustSucceed2(t, client.JoinRoom, ctx, roomId)
+	}
+
+	expected := make([]*api.HelloServerMessage, 0, len(hellos))
+	for _, hello := range hellos {
+		expected = append(expected, hello.Hello)
+	}
+	for _, client := range clients {
+		client.RunUntilJoined(ctx, expected...)
+	}
+}
+
 func MustSucceed1[T any, A1 any](t *testing.T, f func(a1 A1) (T, bool), a1 A1) T {
 	t.Helper()
 	result, ok := f(a1)
