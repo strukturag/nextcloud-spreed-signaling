@@ -30,10 +30,12 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"net"
 	"net/http"
 	"os"
 	"os/signal"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -480,7 +482,7 @@ func (s *ProxyServer) sendLoadToAll(load uint64, incoming api.Bandwidth, outgoin
 
 	msg := s.newLoadEvent(load, incoming, outgoing)
 	s.IterateSessions(func(session *ProxySession) {
-		session.sendMessage(msg)
+		session.queueMessage(msg)
 	})
 }
 
@@ -540,7 +542,7 @@ func (s *ProxyServer) ScheduleShutdown() {
 		},
 	}
 	s.IterateSessions(func(session *ProxySession) {
-		session.sendMessage(msg)
+		session.queueMessage(msg)
 	})
 
 	if !s.HasClients() {
@@ -905,7 +907,7 @@ func (s *ProxyServer) onMcuConnected() {
 	}
 
 	s.IterateSessions(func(session *ProxySession) {
-		session.sendMessage(msg)
+		session.queueMessage(msg)
 	})
 }
 
@@ -924,8 +926,11 @@ func (s *ProxyServer) onMcuDisconnected() {
 	}
 
 	s.IterateSessions(func(session *ProxySession) {
-		session.sendMessage(msg)
-		session.NotifyDisconnected()
+		// Don't block notifying other sessions if a client is slow.
+		session.execute(func() {
+			session.sendMessage(msg)
+			session.NotifyDisconnected()
+		})
 	})
 }
 
@@ -1736,11 +1741,14 @@ func (s *ProxyServer) GetSessionsCount() int64 {
 	return int64(len(s.sessions))
 }
 
+// IterateSessions calls the function for all sessions. The sessions lock is not
+// held while the function is called.
 func (s *ProxyServer) IterateSessions(f func(*ProxySession)) {
 	s.sessionsLock.RLock()
-	defer s.sessionsLock.RUnlock()
+	sessions := slices.Collect(maps.Values(s.sessions))
+	s.sessionsLock.RUnlock()
 
-	for _, session := range s.sessions {
+	for _, session := range sessions {
 		f(session)
 	}
 }

@@ -495,6 +495,15 @@ func (s *ClientSession) AsyncEventReceived(msg *nats.Msg) {
 	s.asyncQueue.Push(msg)
 }
 
+// QueueMessage sends a message from the goroutine processing the events of
+// the session. It doesn't block, so a slow client only delays its own messages.
+// The message is never dropped.
+func (s *ClientSession) QueueMessage(message *api.ServerMessage) {
+	s.asyncQueue.Execute(func() {
+		s.SendMessage(message)
+	})
+}
+
 func (s *ClientSession) run() {
 	s.asyncQueue.Run(s.ctx.Done(), s.processAsyncNatsMessage)
 }
@@ -601,7 +610,15 @@ func (s *ClientSession) SubscribeRoomEvents(roomid string, roomSessionId api.Roo
 // LeaveCall releases the media of the session after it left the call in the
 // given room. Nothing happens if the session moved to a different room or
 // joined the call again in the meantime.
+// The media is released from the goroutine processing the events of the
+// session, so the caller is not blocked by a slow client.
 func (s *ClientSession) LeaveCall(room *Room) {
+	s.asyncQueue.Execute(func() {
+		s.leaveCall(room)
+	})
+}
+
+func (s *ClientSession) leaveCall(room *Room) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
@@ -613,6 +630,30 @@ func (s *ClientSession) LeaveCall(room *Room) {
 
 	s.logger.Printf("Session %s left call %s", s.PublicId(), room.Id())
 	s.releaseMcuObjects()
+}
+
+// LeaveDeletedRoom sends the given message and leaves the deleted room from the
+// goroutine processing the events of the session, so the caller is not blocked
+// by a slow client. The session doesn't leave the room if it moved to a
+// different room in the meantime.
+func (s *ClientSession) LeaveDeletedRoom(room *Room, message *api.ServerMessage) {
+	s.asyncQueue.Execute(func() {
+		s.SendMessage(message)
+
+		s.mu.Lock()
+		if s.GetRoom() != room {
+			s.mu.Unlock()
+			return
+		}
+
+		s.doLeaveRoom(true)
+		hasClient := s.client != nil
+		s.mu.Unlock()
+
+		if hasClient {
+			s.SendMessage(s.hub.newRoomResponse(nil, nil))
+		}
+	})
 }
 
 func (s *ClientSession) LeaveRoom(notify bool) *Room {
@@ -646,6 +687,22 @@ func (s *ClientSession) LeaveRoomWithMessage(notify bool, message *api.ClientMes
 	defer s.mu.Unlock()
 
 	return s.doLeaveRoom(notify)
+}
+
+// detachFromRoom stops receiving events of the current room and removes the
+// session from it. It doesn't acquire the session lock, so it can't be blocked
+// by a slow client. The session must still leave the room afterwards to
+// release its remaining resources.
+func (s *ClientSession) detachFromRoom() {
+	room := s.GetRoom()
+	if room == nil {
+		return
+	}
+
+	if err := s.events.UnregisterRoomListener(room.Id(), s.Backend(), s); err != nil && !errors.Is(err, nats.ErrConnectionClosed) {
+		s.logger.Printf("Error unsubscribing room listener for %s in session %s: %s", room.Id(), s.publicId, err)
+	}
+	room.RemoveSession(s)
 }
 
 // +checklocks:s.mu
@@ -968,6 +1025,13 @@ func (s *ClientSession) SendMessages(messages []*api.ServerMessage) bool {
 }
 
 func (s *ClientSession) OnUpdateOffer(client sfu.Client, offer api.StringMap) {
+	// Called from the SFU, don't block it if the client is slow.
+	s.asyncQueue.Execute(func() {
+		s.processUpdateOffer(client, offer)
+	})
+}
+
+func (s *ClientSession) processUpdateOffer(client sfu.Client, offer api.StringMap) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
@@ -980,6 +1044,13 @@ func (s *ClientSession) OnUpdateOffer(client sfu.Client, offer api.StringMap) {
 }
 
 func (s *ClientSession) OnIceCandidate(client sfu.Client, candidate any) {
+	// Called from the SFU, don't block it if the client is slow.
+	s.asyncQueue.Execute(func() {
+		s.processIceCandidate(client, candidate)
+	})
+}
+
+func (s *ClientSession) processIceCandidate(client sfu.Client, candidate any) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 

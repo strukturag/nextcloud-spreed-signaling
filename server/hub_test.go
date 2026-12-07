@@ -3895,6 +3895,474 @@ func TestJoinRoomSupersededByLeaveAndSameJoin(t *testing.T) {
 	}
 }
 
+type blockingTestClient struct {
+	ClientWithSession
+
+	ctx     context.Context
+	blocked chan struct{}
+	release chan struct{}
+}
+
+func (c *blockingTestClient) SendMessage(message client.WritableClientMessage) bool {
+	select {
+	case c.blocked <- struct{}{}:
+	default:
+	}
+	select {
+	case <-c.release:
+	case <-c.ctx.Done():
+	}
+	return c.ClientWithSession.SendMessage(message)
+}
+
+func TestClientMessageToSessionIdSlowRecipient(t *testing.T) {
+	t.Parallel()
+	require := require.New(t)
+	assert := assert.New(t)
+	hub, _, _, server := CreateHubForTest(t)
+
+	ctx, cancel := context.WithTimeout(context.Background(), testTimeout)
+	defer cancel()
+
+	client1, hello1 := NewTestClientWithHello(ctx, t, server, hub, testDefaultUserId+"1")
+	client2, hello2 := NewTestClientWithHello(ctx, t, server, hub, testDefaultUserId+"2")
+	client3, hello3 := NewTestClientWithHello(ctx, t, server, hub, testDefaultUserId+"3")
+
+	session2, ok := hub.GetSessionByPublicId(hello2.Hello.SessionId).(*ClientSession)
+	require.True(ok)
+
+	// Simulate a slow connection of the second client.
+	slow := &blockingTestClient{
+		ctx:     ctx,
+		blocked: make(chan struct{}, 1),
+		release: make(chan struct{}),
+	}
+	session2.mu.Lock()
+	slow.ClientWithSession = session2.client
+	session2.client = slow
+	session2.mu.Unlock()
+	defer func() {
+		session2.mu.Lock()
+		defer session2.mu.Unlock()
+		session2.client = slow.ClientWithSession
+	}()
+
+	recipient2 := api.MessageClientMessageRecipient{
+		Type:      "session",
+		SessionId: hello2.Hello.SessionId,
+	}
+	recipient3 := api.MessageClientMessageRecipient{
+		Type:      "session",
+		SessionId: hello3.Hello.SessionId,
+	}
+
+	data2 := "from-1-to-2"
+	require.NoError(client1.SendMessage(recipient2, data2))
+	select {
+	case <-slow.blocked:
+	case <-ctx.Done():
+		require.NoError(ctx.Err())
+	}
+
+	// Messages to other sessions are not delayed by the slow recipient.
+	data3 := "from-1-to-3"
+	require.NoError(client1.SendMessage(recipient3, data3))
+	var payload3 string
+	if checkReceiveClientMessage(ctx, t, client3, "session", hello1.Hello, &payload3) {
+		assert.Equal(data3, payload3)
+	}
+
+	close(slow.release)
+	var payload2 string
+	if checkReceiveClientMessage(ctx, t, client2, "session", hello1.Hello, &payload2) {
+		assert.Equal(data2, payload2)
+	}
+}
+
+func TestRoomMessageSlowSession(t *testing.T) {
+	t.Parallel()
+	require := require.New(t)
+	assert := assert.New(t)
+	hub, _, _, server := CreateHubForTest(t)
+
+	ctx, cancel := context.WithTimeout(context.Background(), testTimeout)
+	defer cancel()
+
+	client1, hello1 := NewTestClientWithHello(ctx, t, server, hub, testDefaultUserId+"1")
+	client2, hello2 := NewTestClientWithHello(ctx, t, server, hub, testDefaultUserId+"2")
+
+	roomId := "test-room"
+	roomMsg := MustSucceed2(t, client1.JoinRoom, ctx, roomId)
+	require.Equal(roomId, roomMsg.Room.RoomId)
+	client1.RunUntilJoined(ctx, hello1.Hello)
+
+	roomMsg = MustSucceed2(t, client2.JoinRoom, ctx, roomId)
+	require.Equal(roomId, roomMsg.Room.RoomId)
+	client2.RunUntilJoined(ctx, hello1.Hello, hello2.Hello)
+	client1.RunUntilJoined(ctx, hello2.Hello)
+
+	room := hub.getRoom(roomId)
+	require.NotNil(room)
+
+	session2, ok := hub.GetSessionByPublicId(hello2.Hello.SessionId).(*ClientSession)
+	require.True(ok)
+
+	// Simulate a slow connection of the second client.
+	slow := &blockingTestClient{
+		ctx:     ctx,
+		blocked: make(chan struct{}, 1),
+		release: make(chan struct{}),
+	}
+	session2.mu.Lock()
+	slow.ClientWithSession = session2.client
+	session2.client = slow
+	session2.mu.Unlock()
+	defer func() {
+		session2.mu.Lock()
+		defer session2.mu.Unlock()
+		session2.client = slow.ClientWithSession
+	}()
+
+	data := json.RawMessage(`{"type":"test"}`)
+	processed := make(chan struct{})
+	go func() {
+		defer close(processed)
+		room.processAsyncMessage(&events.AsyncMessage{
+			Type: "room",
+			Room: &talk.BackendServerRoomRequest{
+				Type: "message",
+				Message: &talk.BackendRoomMessageRequest{
+					Data: data,
+				},
+			},
+		})
+	}()
+
+	select {
+	case <-slow.blocked:
+	case <-ctx.Done():
+		require.NoError(ctx.Err())
+	}
+
+	// Processing events of the room is not blocked by the slow session.
+	select {
+	case <-processed:
+	case <-ctx.Done():
+		require.NoError(ctx.Err())
+	}
+
+	if msg, ok := client1.RunUntilRoomMessage(ctx); ok {
+		assert.Equal(roomId, msg.RoomId)
+		assert.JSONEq(string(data), string(msg.Data))
+	}
+
+	close(slow.release)
+	if msg, ok := client2.RunUntilRoomMessage(ctx); ok {
+		assert.Equal(roomId, msg.RoomId)
+		assert.JSONEq(string(data), string(msg.Data))
+	}
+}
+
+func TestRoomBackendRequestSlowSession(t *testing.T) {
+	t.Parallel()
+
+	testcases := map[string]struct {
+		request func(roomId string, hello *api.HelloServerMessage) *talk.BackendServerRoomRequest
+		check   func(ctx context.Context, t *testing.T, client *TestClient, roomId string)
+	}{
+		"incall": {
+			request: func(roomId string, hello *api.HelloServerMessage) *talk.BackendServerRoomRequest {
+				return &talk.BackendServerRoomRequest{
+					Type: "incall",
+					InCall: &talk.BackendRoomInCallRequest{
+						InCall: json.RawMessage("0"),
+						Changed: []api.StringMap{
+							{
+								// The room receives the public session id from the backend server.
+								"sessionId": hello.SessionId,
+								"inCall":    0,
+							},
+						},
+					},
+				}
+			},
+		},
+		"delete": {
+			request: func(roomId string, hello *api.HelloServerMessage) *talk.BackendServerRoomRequest {
+				return &talk.BackendServerRoomRequest{
+					Type:   "delete",
+					Delete: &talk.BackendRoomDeleteRequest{},
+				}
+			},
+			check: func(ctx context.Context, t *testing.T, client *TestClient, roomId string) {
+				assert := assert.New(t)
+				if msg, ok := client.RunUntilMessage(ctx); ok {
+					if checkMessageType(t, msg, "event") {
+						assert.Equal("roomlist", msg.Event.Target)
+						assert.Equal("disinvite", msg.Event.Type)
+						assert.Equal(roomId, msg.Event.Disinvite.RoomId)
+					}
+				}
+				if msg, ok := client.RunUntilMessage(ctx); ok {
+					if checkMessageType(t, msg, "room") {
+						assert.Empty(msg.Room.RoomId)
+					}
+				}
+			},
+		},
+	}
+
+	for name, tc := range testcases {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			require := require.New(t)
+			assert := assert.New(t)
+			hub, _, _, server := CreateHubForTest(t)
+
+			ctx, cancel := context.WithTimeout(context.Background(), testTimeout)
+			defer cancel()
+
+			client1, hello1 := NewTestClientWithHello(ctx, t, server, hub, testDefaultUserId+"1")
+			client2, hello2 := NewTestClientWithHello(ctx, t, server, hub, testDefaultUserId+"2")
+
+			roomId := "test-room"
+			roomMsg := MustSucceed2(t, client1.JoinRoom, ctx, roomId)
+			require.Equal(roomId, roomMsg.Room.RoomId)
+			client1.RunUntilJoined(ctx, hello1.Hello)
+
+			roomMsg = MustSucceed2(t, client2.JoinRoom, ctx, roomId)
+			require.Equal(roomId, roomMsg.Room.RoomId)
+			client2.RunUntilJoined(ctx, hello1.Hello, hello2.Hello)
+			client1.RunUntilJoined(ctx, hello2.Hello)
+
+			room := hub.getRoom(roomId)
+			require.NotNil(room)
+
+			session2, ok := hub.GetSessionByPublicId(hello2.Hello.SessionId).(*ClientSession)
+			require.True(ok)
+
+			// Simulate a slow connection of the second client.
+			slow := &blockingTestClient{
+				ctx:     ctx,
+				blocked: make(chan struct{}, 1),
+				release: make(chan struct{}),
+			}
+			session2.mu.Lock()
+			slow.ClientWithSession = session2.client
+			session2.client = slow
+			session2.mu.Unlock()
+			defer func() {
+				session2.mu.Lock()
+				defer session2.mu.Unlock()
+				if session2.client == slow {
+					session2.client = slow.ClientWithSession
+				}
+			}()
+
+			// The session is locked while sending to the slow client.
+			data := json.RawMessage(`{"type":"test"}`)
+			go session2.SendMessage(&api.ServerMessage{
+				Type: "message",
+				Message: &api.MessageServerMessage{
+					Sender: &api.MessageServerMessageSender{
+						Type:      "session",
+						SessionId: hello1.Hello.SessionId,
+						UserId:    hello1.Hello.UserId,
+					},
+					Data: data,
+				},
+			})
+			select {
+			case <-slow.blocked:
+			case <-ctx.Done():
+				require.NoError(ctx.Err())
+			}
+
+			processed := make(chan struct{})
+			go func() {
+				defer close(processed)
+				room.processAsyncMessage(&events.AsyncMessage{
+					Type: "room",
+					Room: tc.request(roomId, hello2.Hello),
+				})
+			}()
+
+			// Processing events of the room is not blocked by the slow session.
+			select {
+			case <-processed:
+			case <-ctx.Done():
+				require.NoError(ctx.Err())
+			}
+
+			close(slow.release)
+			var payload json.RawMessage
+			if checkReceiveClientMessage(ctx, t, client2, "session", hello1.Hello, &payload) {
+				assert.JSONEq(string(data), string(payload))
+			}
+			if tc.check != nil {
+				tc.check(ctx, t, client2, roomId)
+			}
+		})
+	}
+}
+
+func TestSfuCandidateSlowSession(t *testing.T) {
+	t.Parallel()
+	require := require.New(t)
+	assert := assert.New(t)
+	hub, _, _, server := CreateHubForTest(t)
+
+	mcu := sfutest.NewSFU(t)
+	hub.SetMcu(mcu)
+
+	ctx, cancel := context.WithTimeout(context.Background(), testTimeout)
+	defer cancel()
+
+	client, hello := NewTestClientWithHello(ctx, t, server, hub, testDefaultUserId)
+
+	session, ok := hub.GetSessionByPublicId(hello.Hello.SessionId).(*ClientSession)
+	require.True(ok)
+
+	publisher, err := mcu.NewPublisher(ctx, session, session.PublicId(), "the-sid", sfu.StreamTypeVideo, sfu.NewPublisherSettings{}, nil)
+	require.NoError(err)
+
+	// Simulate a slow connection of the client.
+	slow := &blockingTestClient{
+		ctx:     ctx,
+		blocked: make(chan struct{}, 1),
+		release: make(chan struct{}),
+	}
+	session.mu.Lock()
+	session.publishers = map[sfu.StreamType]sfu.Publisher{
+		sfu.StreamTypeVideo: publisher,
+	}
+	slow.ClientWithSession = session.client
+	session.client = slow
+	session.mu.Unlock()
+	defer func() {
+		session.mu.Lock()
+		defer session.mu.Unlock()
+		session.client = slow.ClientWithSession
+	}()
+
+	candidate := "candidate:0 1 UDP 2122194687 192.0.2.4 61665 typ host"
+	processed := make(chan struct{})
+	go func() {
+		defer close(processed)
+		session.OnIceCandidate(publisher, candidate)
+	}()
+
+	select {
+	case <-slow.blocked:
+	case <-ctx.Done():
+		require.NoError(ctx.Err())
+	}
+
+	// The SFU is not blocked by the slow session.
+	select {
+	case <-processed:
+	case <-ctx.Done():
+		require.NoError(ctx.Err())
+	}
+
+	close(slow.release)
+	if msg, ok := client.RunUntilMessage(ctx); ok && checkMessageType(t, msg, "message") {
+		var data api.AnswerOfferMessage
+		if assert.NoError(json.Unmarshal(msg.Message.Data, &data)) {
+			assert.Equal("candidate", data.Type)
+			assert.Equal(hello.Hello.SessionId, data.From)
+			assert.Equal("the-sid", data.Sid)
+			assert.Equal(candidate, data.Payload["candidate"])
+		}
+	}
+}
+
+func TestResumeSessionSlowPreviousClient(t *testing.T) {
+	t.Parallel()
+	require := require.New(t)
+	assert := assert.New(t)
+	hub, _, _, server := CreateHubForTest(t)
+
+	ctx, cancel := context.WithTimeout(context.Background(), testTimeout)
+	defer cancel()
+
+	client1, hello1 := NewTestClientWithHello(ctx, t, server, hub, testDefaultUserId+"1")
+
+	session, ok := hub.GetSessionByPublicId(hello1.Hello.SessionId).(*ClientSession)
+	require.True(ok)
+
+	// Simulate a slow connection of the client, the session is blocked while
+	// sending a message.
+	slow := &blockingTestClient{
+		ctx:     ctx,
+		blocked: make(chan struct{}, 1),
+		release: make(chan struct{}),
+	}
+	session.mu.Lock()
+	slow.ClientWithSession = session.client
+	session.client = slow
+	session.mu.Unlock()
+	defer func() {
+		session.mu.Lock()
+		defer session.mu.Unlock()
+		if session.client == slow {
+			session.client = slow.ClientWithSession
+		}
+	}()
+
+	session.QueueMessage(&api.ServerMessage{
+		Type: "event",
+		Event: &api.EventServerMessage{
+			Target: "room",
+			Type:   "message",
+			Message: &api.RoomEventMessage{
+				RoomId: "test-room",
+				Data:   json.RawMessage(`{"type":"test"}`),
+			},
+		},
+	})
+	select {
+	case <-slow.blocked:
+	case <-ctx.Done():
+		require.NoError(ctx.Err())
+	}
+
+	// Resume the session from a new connection while the previous is blocked.
+	client2 := NewTestClient(t, server, hub)
+	defer client2.CloseWithBye()
+	require.NoError(client2.SendHelloResume(hello1.Hello.ResumeId))
+
+	// Give the hub some time to process the resume request.
+	time.Sleep(100 * time.Millisecond)
+
+	// Other clients can still connect.
+	ctx3, cancel3 := context.WithTimeout(ctx, time.Second)
+	defer cancel3()
+	client3 := NewTestClient(t, server, hub)
+	defer client3.CloseWithBye()
+	require.NoError(client3.SendHello(testDefaultUserId + "3"))
+	if hello3, ok := client3.RunUntilHello(ctx3); ok {
+		assert.Equal(testDefaultUserId+"3", hello3.Hello.UserId)
+	}
+
+	close(slow.release)
+	if hello2, ok := client2.RunUntilHello(ctx); ok {
+		assert.Equal(hello1.Hello.SessionId, hello2.Hello.SessionId)
+		assert.Equal(hello1.Hello.ResumeId, hello2.Hello.ResumeId)
+	}
+
+	if msg, ok := client1.RunUntilRoomMessage(ctx); ok {
+		assert.Equal("test-room", msg.RoomId)
+	}
+	if msg, ok := client1.RunUntilMessage(ctx); ok {
+		assert.Equal("bye", msg.Type, "%+v", msg)
+		if assert.NotNil(msg.Bye, "%+v", msg) {
+			assert.Equal("session_resumed", msg.Bye.Reason, "%+v", msg)
+		}
+	}
+	client1.RunUntilClosed(ctx)
+}
+
 func TestClientMessageToSessionIdWhileDisconnected(t *testing.T) {
 	t.Parallel()
 	require := require.New(t)
@@ -4097,6 +4565,94 @@ func TestClientTakeoverRoomSession(t *testing.T) {
 			RunTestClientTakeoverRoomSession(t)
 		})
 	}
+}
+
+func TestClientTakeoverRoomSessionSlowPreviousClient(t *testing.T) {
+	t.Parallel()
+	require := require.New(t)
+	assert := assert.New(t)
+	hub, _, _, server := CreateHubForTest(t)
+
+	ctx, cancel := context.WithTimeout(context.Background(), testTimeout)
+	defer cancel()
+
+	client1, hello1 := NewTestClientWithHello(ctx, t, server, hub, testDefaultUserId+"1")
+
+	roomId := "test-room-takeover-room-session"
+	roomSessionid := api.RoomSessionId("room-session-id")
+	roomMsg := MustSucceed3(t, client1.JoinRoomWithRoomSession, ctx, roomId, roomSessionid)
+	require.Equal(roomId, roomMsg.Room.RoomId)
+	client1.RunUntilJoined(ctx, hello1.Hello)
+
+	session1, ok := hub.GetSessionByPublicId(hello1.Hello.SessionId).(*ClientSession)
+	require.True(ok)
+
+	// Simulate a slow connection of the first client.
+	slow := &blockingTestClient{
+		ctx:     ctx,
+		blocked: make(chan struct{}, 1),
+		release: make(chan struct{}),
+	}
+	session1.mu.Lock()
+	slow.ClientWithSession = session1.client
+	session1.client = slow
+	session1.mu.Unlock()
+	defer func() {
+		session1.mu.Lock()
+		defer session1.mu.Unlock()
+		if session1.client == slow {
+			session1.client = slow.ClientWithSession
+		}
+	}()
+
+	// The session is locked while sending to the slow client.
+	data := json.RawMessage(`{"type":"test"}`)
+	go session1.SendMessage(&api.ServerMessage{
+		Type: "message",
+		Message: &api.MessageServerMessage{
+			Sender: &api.MessageServerMessageSender{
+				Type:      "session",
+				SessionId: hello1.Hello.SessionId,
+				UserId:    hello1.Hello.UserId,
+			},
+			Data: data,
+		},
+	})
+	select {
+	case <-slow.blocked:
+	case <-ctx.Done():
+		require.NoError(ctx.Err())
+	}
+
+	client2, hello2 := NewTestClientWithHello(ctx, t, server, hub, testDefaultUserId+"2")
+
+	// Joining with the same room session id is not blocked by the slow client.
+	joinCtx, joinCancel := context.WithTimeout(ctx, 2*time.Second)
+	defer joinCancel()
+	roomMsg = MustSucceed3(t, client2.JoinRoomWithRoomSession, joinCtx, roomId, roomSessionid)
+	require.Equal(roomId, roomMsg.Room.RoomId)
+
+	sid, err := hub.GetSessionIdByRoomSessionId(ctx, roomSessionid, false)
+	require.NoError(err)
+	assert.Equal(hello2.Hello.SessionId, sid)
+
+	close(slow.release)
+	var payload json.RawMessage
+	if checkReceiveClientMessage(ctx, t, client1, "session", hello1.Hello, &payload) {
+		assert.JSONEq(string(data), string(payload))
+	}
+	if msg, ok := client1.RunUntilMessage(ctx); ok {
+		if checkMessageType(t, msg, "bye") {
+			assert.Equal("room_session_reconnected", msg.Bye.Reason)
+		}
+	}
+	client1.RunUntilClosed(ctx)
+	assert.Nil(hub.GetSessionByPublicId(hello1.Hello.SessionId))
+
+	// The mapping of the new session is not removed by the closed session.
+	sid, err = hub.GetSessionIdByRoomSessionId(ctx, roomSessionid, false)
+	require.NoError(err)
+	assert.Equal(hello2.Hello.SessionId, sid)
 }
 
 func RunTestClientTakeoverRoomSession(t *testing.T) {
@@ -6327,6 +6883,105 @@ func TestGeoipOverrides(t *testing.T) {
 	assert.EqualValues(country1, hub.LookupCountry("10.1.1.2"))
 	assert.EqualValues(country2, hub.LookupCountry("10.2.1.2"))
 	assert.EqualValues(strings.ToUpper(country3), hub.LookupCountry("192.168.10.20"))
+}
+
+func TestDialoutSlowSession(t *testing.T) {
+	t.Parallel()
+	logger := logtest.NewLoggerForTest(t)
+	ctx := log.NewLoggerContext(t.Context(), logger)
+	require := require.New(t)
+	assert := assert.New(t)
+	_, backend, _, hub, _, server := CreateBackendServerForTest(t)
+
+	ctx, cancel := context.WithTimeout(ctx, testTimeout)
+	defer cancel()
+
+	internalClient := NewTestClient(t, server, hub)
+	defer internalClient.CloseWithBye()
+	require.NoError(internalClient.SendHelloInternalWithFeatures([]string{"start-dialout"}))
+	hello := MustSucceed1(t, internalClient.RunUntilHello, ctx)
+
+	session, ok := hub.GetSessionByPublicId(hello.Hello.SessionId).(*ClientSession)
+	require.True(ok)
+
+	// Simulate a slow connection of the internal client.
+	slow := &blockingTestClient{
+		ctx:     ctx,
+		blocked: make(chan struct{}, 1),
+		release: make(chan struct{}),
+	}
+	session.mu.Lock()
+	slow.ClientWithSession = session.client
+	session.client = slow
+	session.mu.Unlock()
+	defer func() {
+		session.mu.Lock()
+		defer session.mu.Unlock()
+		if session.client == slow {
+			session.client = slow.ClientWithSession
+		}
+	}()
+
+	roomId := "12345"
+	request := &talk.BackendServerRoomRequest{
+		Type: "dialout",
+		Dialout: &talk.BackendRoomDialoutRequest{
+			Number: "+1234567890",
+		},
+	}
+
+	// The slow client blocks sending a previous message.
+	data := json.RawMessage(`{"type":"test"}`)
+	session.QueueMessage(&api.ServerMessage{
+		Type: "message",
+		Message: &api.MessageServerMessage{
+			Sender: &api.MessageServerMessageSender{
+				Type:      "session",
+				SessionId: hello.Hello.SessionId,
+				UserId:    hello.Hello.UserId,
+			},
+			Data: data,
+		},
+	})
+	select {
+	case <-slow.blocked:
+	case <-ctx.Done():
+		require.NoError(ctx.Err())
+	}
+
+	requestCtx, requestCancel := context.WithCancel(ctx)
+	defer requestCancel()
+	type result struct {
+		response any
+		err      error
+	}
+	done := make(chan result, 1)
+	go func() {
+		response, err := backend.startDialoutInSession(requestCtx, session, roomId, session.Backend(), "", request)
+		done <- result{response, err}
+	}()
+
+	// The cancelled request is not blocked by the slow client.
+	time.Sleep(100 * time.Millisecond)
+	requestCancel()
+	select {
+	case r := <-done:
+		assert.Nil(r.response)
+		assert.ErrorIs(r.err, context.Canceled)
+	case <-ctx.Done():
+		require.NoError(ctx.Err())
+	}
+
+	close(slow.release)
+	var payload json.RawMessage
+	if checkReceiveClientMessage(ctx, t, internalClient, "session", hello.Hello, &payload) {
+		assert.JSONEq(string(data), string(payload))
+	}
+
+	// The dialout request is not sent as the request was cancelled before.
+	ctx2, cancel2 := context.WithTimeout(ctx, 200*time.Millisecond)
+	defer cancel2()
+	internalClient.RunUntilErrorIs(ctx2, ErrNoMessageReceived, context.DeadlineExceeded)
 }
 
 func TestDialoutStatus(t *testing.T) {

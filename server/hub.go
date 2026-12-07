@@ -36,6 +36,7 @@ import (
 	"errors"
 	"fmt"
 	"hash/fnv"
+	"maps"
 	"net"
 	"net/http"
 	"net/url"
@@ -921,10 +922,18 @@ func (h *Hub) GetPublisherIdForSessionId(ctx context.Context, sessionId api.Publ
 	return nil, status.Error(codes.NotFound, "no such publisher")
 }
 
-func (h *Hub) GetDialoutSessions(roomId string, backend *talk.Backend) (result []*ClientSession) {
+// getDialoutSessions returns the current dialout sessions. The sessions must
+// not be accessed while holding the hub lock, as they might be blocked while
+// sending to a slow client.
+func (h *Hub) getDialoutSessions() []*ClientSession {
 	h.mu.RLock()
 	defer h.mu.RUnlock()
-	for session := range h.dialoutSessions {
+
+	return slices.Collect(maps.Keys(h.dialoutSessions))
+}
+
+func (h *Hub) GetDialoutSessions(roomId string, backend *talk.Backend) (result []*ClientSession) {
+	for _, session := range h.getDialoutSessions() {
 		if !backend.HasUrl(session.BackendUrl()) {
 			continue
 		}
@@ -971,13 +980,15 @@ func (h *Hub) checkExpiredSessions(now time.Time) {
 func (h *Hub) checkAnonymousSessions(now time.Time) {
 	for session, timeout := range h.anonymousSessions {
 		if now.After(timeout) {
-			// This will close the client connection.
-			h.mu.Unlock()
-			if client := session.GetClient(); client != nil {
-				client.SendByeResponseWithReason(nil, "room_join_timeout")
-			}
-			session.Close()
-			h.mu.Lock()
+			delete(h.anonymousSessions, session)
+			// Don't block housekeeping if the client is slow.
+			go func() {
+				// This will close the client connection.
+				if client := session.GetClient(); client != nil {
+					client.SendByeResponseWithReason(nil, "room_join_timeout")
+				}
+				session.Close()
+			}()
 		}
 	}
 }
@@ -986,10 +997,15 @@ func (h *Hub) checkAnonymousSessions(now time.Time) {
 func (h *Hub) checkInitialHello(now time.Time) {
 	for client, timeout := range h.expectHelloClients {
 		if now.After(timeout) {
-			// This will close the client connection.
-			h.mu.Unlock()
-			client.SendByeResponseWithReason(nil, "hello_timeout")
-			h.mu.Lock()
+			delete(h.expectHelloClients, client)
+			// Don't block housekeeping if the client is slow.
+			go func() {
+				// This will close the client connection.
+				if !client.SendByeResponseWithReason(nil, "hello_timeout") {
+					// The timeout is not checked again, so make sure the client is closed.
+					client.Close()
+				}
+			}()
 		}
 	}
 }
@@ -1499,10 +1515,30 @@ func (h *Hub) processHello(client ClientWithSession, message *api.ClientMessage)
 			h.mu.Unlock()
 			return
 		}
+		h.mu.Unlock()
 
+		// The session lock must not be acquired while holding the hub lock, it
+		// might be held while sending to a slow (previous) client.
 		if prev := clientSession.SetClient(client); prev != nil {
 			h.logger.Printf("Closing previous client from %s for session %s", prev.RemoteAddr(), session.PublicId())
-			prev.SendByeResponseWithReason(nil, "session_resumed")
+			// Don't block the new client if the previous client is slow.
+			go prev.SendByeResponseWithReason(nil, "session_resumed")
+		}
+
+		h.mu.Lock()
+		if h.sessions[data.Sid] != session {
+			// The session was closed while resuming.
+			h.mu.Unlock()
+			clientSession.ClearClient(client)
+			statsHubSessionResumeFailed.Inc()
+			client.SendMessage(message.NewErrorServerMessage(NoSuchSession))
+			return
+		}
+		if client.GetSession() != session || !client.IsConnected() {
+			// The client was replaced by another resume or disconnected in the
+			// meantime, the bookkeeping is done there.
+			h.mu.Unlock()
+			return
 		}
 
 		delete(h.expiredSessions, clientSession)
@@ -1844,14 +1880,26 @@ func (h *Hub) DisconnectSessionByRoomSessionId(sessionId api.PublicSessionId, ro
 }
 
 func (h *Hub) disconnectSessionWithReason(session Session, reason string) {
-	session.LeaveRoom(false)
-	switch sess := session.(type) {
-	case *ClientSession:
+	sess, ok := session.(*ClientSession)
+	if !ok {
+		session.LeaveRoom(false)
+		session.Close()
+		return
+	}
+
+	// The session must have left the room before a session with the same room
+	// session id joins. The remaining cleanup is done when leaving the room below.
+	sess.detachFromRoom()
+
+	// Don't block the caller (e.g. a session joining with the same room session
+	// id) if the client of the disconnected session is slow.
+	go func() {
+		sess.LeaveRoom(false)
 		if client := sess.GetClient(); client != nil {
 			client.SendByeResponseWithReason(nil, reason)
 		}
-	}
-	session.Close()
+		sess.Close()
+	}()
 }
 
 func (h *Hub) sendRoom(session *ClientSession, message *api.ClientMessage, room *Room) bool {
@@ -2711,7 +2759,9 @@ func (h *Hub) processMessageMsg(sess Session, message *api.ClientMessage) {
 			return
 		}
 
-		recipient.SendMessage(response)
+		// Don't block processing further messages of the sender if the
+		// recipient is slow.
+		recipient.QueueMessage(response)
 	} else {
 		if clientData != nil && clientData.Type == "sendoffer" {
 			if err := session.IsAllowedToSend(clientData); err != nil {
@@ -2910,7 +2960,9 @@ func (h *Hub) processControlMsg(session Session, message *api.ClientMessage) {
 		},
 	}
 	if recipient != nil {
-		recipient.SendMessage(response)
+		// Don't block processing further messages of the sender if the
+		// recipient is slow.
+		recipient.QueueMessage(response)
 	} else {
 		async := &events.AsyncMessage{
 			Type:           "message",
@@ -3475,15 +3527,15 @@ func (h *Hub) processRoomDeleted(room *Room, message *talk.BackendServerRoomRequ
 	for _, session := range sessions {
 		session.SetPendingCloseRoom(roomId)
 		// The session is no longer in the room
-		if _, ok := session.(*VirtualSession); !ok {
-			session.SendMessage(msg)
-		}
-		session.LeaveRoom(true)
 		switch sess := session.(type) {
 		case *ClientSession:
-			if client := sess.GetClient(); client != nil {
-				h.sendRoom(sess, nil, nil)
-			}
+			// Don't block processing further events of the room if a session is slow.
+			sess.LeaveDeletedRoom(room, msg)
+		case *VirtualSession:
+			sess.LeaveRoom(true)
+		default:
+			session.QueueMessage(msg)
+			session.LeaveRoom(true)
 		}
 	}
 }
@@ -3505,10 +3557,7 @@ func (h *Hub) GetStats() api.StringMap {
 }
 
 func (h *Hub) GetServerInfoDialout() (result []talk.BackendServerInfoDialout) {
-	h.mu.RLock()
-	defer h.mu.RUnlock()
-
-	for session := range h.dialoutSessions {
+	for _, session := range h.getDialoutSessions() {
 		dialout := talk.BackendServerInfoDialout{
 			SessionId: session.PublicId(),
 		}

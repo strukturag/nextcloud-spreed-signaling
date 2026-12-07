@@ -103,7 +103,7 @@ func (q *AsyncQueue) Execute(fn func()) {
 
 func (q *AsyncQueue) push(entry asyncQueueEntry) {
 	q.mu.Lock()
-	// Functions are never dropped, they are only used internally.
+	// Functions are never dropped.
 	if entry.fn == nil && len(q.pending) >= q.maxPending {
 		q.dropped++
 		if q.dropped&(q.dropped-1) == 0 {
