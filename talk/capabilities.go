@@ -25,15 +25,19 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"math"
 	"net/http"
 	"net/url"
+	"path"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/pquerna/cachecontrol/cacheobject"
 
 	"github.com/strukturag/nextcloud-spreed-signaling/v2/api"
+	"github.com/strukturag/nextcloud-spreed-signaling/v2/internal"
 	"github.com/strukturag/nextcloud-spreed-signaling/v2/log"
 	"github.com/strukturag/nextcloud-spreed-signaling/v2/pool"
 )
@@ -58,6 +62,21 @@ const (
 
 	// Don't invalidate more than once per minute.
 	maxInvalidateInterval = time.Minute
+
+	// defaultMaxCapabilitiesEntries is the maximum number of capabilities to
+	// cache. The least recently used entry is removed if the limit is reached.
+	defaultMaxCapabilitiesEntries = 1024
+
+	// maxCapabilitiesIdleTime is the duration after which unused capabilities
+	// are removed from the cache.
+	maxCapabilitiesIdleTime = time.Hour
+
+	// capabilitiesCleanupInterval specifies how often unused capabilities are
+	// removed from the cache.
+	capabilitiesCleanupInterval = time.Minute
+
+	// ocsBasePath is the path of the OCS endpoint below the Nextcloud base url.
+	ocsBasePath = "/ocs/v2.php/"
 )
 
 var (
@@ -65,6 +84,9 @@ var (
 )
 
 type capabilitiesEntry struct {
+	// lastUsed is the time (in unix nanoseconds) the entry was last used.
+	lastUsed atomic.Int64
+
 	mu sync.RWMutex
 	// +checklocks:mu
 	c *Capabilities
@@ -131,15 +153,9 @@ func (e *capabilitiesEntry) update(ctx context.Context, u *url.URL, now time.Tim
 		return false, nil
 	}
 
+	// The passed url is the base url of the Nextcloud instance.
 	capUrl := *u
-	if !strings.Contains(capUrl.Path, "ocs/v2.php") {
-		if !strings.HasSuffix(capUrl.Path, "/") {
-			capUrl.Path += "/"
-		}
-		capUrl.Path += "ocs/v2.php/cloud/capabilities"
-	} else if pos := strings.Index(capUrl.Path, "/ocs/v2.php/"); pos >= 0 {
-		capUrl.Path = capUrl.Path[:pos+11] + "/cloud/capabilities"
-	}
+	capUrl.Path += "ocs/v2.php/cloud/capabilities"
 
 	logger.Printf("Capabilities expired for %s, updating", capUrl.String())
 
@@ -258,6 +274,10 @@ type Capabilities struct {
 	entries map[string]*capabilitiesEntry
 	// +checklocks:mu
 	nextInvalidate map[string]time.Time
+	// +checklocks:mu
+	maxEntries int
+	// +checklocks:mu
+	nextCleanup time.Time
 
 	buffers pool.BufferPool
 }
@@ -270,6 +290,7 @@ func NewCapabilities(version string, pool *pool.HttpClientPool) (*Capabilities, 
 		pool:           pool,
 		entries:        make(map[string]*capabilitiesEntry),
 		nextInvalidate: make(map[string]time.Time),
+		maxEntries:     defaultMaxCapabilitiesEntries,
 	}
 
 	return result, nil
@@ -291,18 +312,14 @@ type CapabilitiesResponse struct {
 
 func (c *Capabilities) getCapabilities(key string) (*capabilitiesEntry, bool) {
 	c.mu.RLock()
-	defer c.mu.RUnlock()
-
 	now := c.getNow()
 	entry, found := c.entries[key]
+	c.mu.RUnlock()
 	if !found {
-		// Upgrade to write-lock
-		c.mu.RUnlock()
-		defer c.mu.RLock()
-
-		entry = c.newCapabilitiesEntry(key)
+		entry = c.newCapabilitiesEntry(key, now)
 	}
 
+	entry.lastUsed.Store(now.UnixNano())
 	return entry, entry.valid(now)
 }
 
@@ -315,39 +332,99 @@ func (c *Capabilities) invalidateCapabilities(key string) {
 		return
 	}
 
-	if entry, found := c.entries[key]; found {
-		entry.invalidate()
+	entry, found := c.entries[key]
+	if !found {
+		// Nothing to invalidate.
+		return
 	}
 
+	entry.invalidate()
 	c.nextInvalidate[key] = now.Add(maxInvalidateInterval)
 }
 
-func (c *Capabilities) newCapabilitiesEntry(key string) *capabilitiesEntry {
+func (c *Capabilities) newCapabilitiesEntry(key string, now time.Time) *capabilitiesEntry {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 
 	entry, found := c.entries[key]
 	if !found {
+		c.cleanupEntriesLocked(now)
+
 		entry = newCapabilitiesEntry(c)
+		entry.lastUsed.Store(now.UnixNano())
 		c.entries[key] = entry
 	}
 
 	return entry
 }
 
-func (c *Capabilities) getKeyForUrl(u *url.URL) string {
-	key := u.String()
-	return key
+// cleanupEntriesLocked removes unused entries and makes sure there is space
+// for a new entry in the cache.
+// +checklocks:c.mu
+func (c *Capabilities) cleanupEntriesLocked(now time.Time) {
+	if !c.nextCleanup.After(now) {
+		c.nextCleanup = now.Add(capabilitiesCleanupInterval)
+
+		idle := now.Add(-maxCapabilitiesIdleTime).UnixNano()
+		for key, entry := range c.entries {
+			if entry.lastUsed.Load() < idle {
+				delete(c.entries, key)
+				delete(c.nextInvalidate, key)
+			}
+		}
+		for key, next := range c.nextInvalidate {
+			if !next.After(now) {
+				delete(c.nextInvalidate, key)
+			}
+		}
+	}
+
+	for c.maxEntries > 0 && len(c.entries) >= c.maxEntries {
+		var oldestKey string
+		oldest := int64(math.MaxInt64)
+		for key, entry := range c.entries {
+			if lastUsed := entry.lastUsed.Load(); lastUsed < oldest {
+				oldest = lastUsed
+				oldestKey = key
+			}
+		}
+
+		delete(c.entries, oldestKey)
+		delete(c.nextInvalidate, oldestKey)
+	}
+}
+
+// getBaseUrl returns the base url of the Nextcloud instance that serves the
+// given url. Parts that don't identify the instance (userinfo, query, fragment,
+// path below the OCS endpoint) are removed, so all urls of an instance share
+// the same capabilities and clients can't create arbitrary cache entries.
+func getBaseUrl(u *url.URL) *url.URL {
+	p := u.Path
+	if pos := strings.Index(p+"/", ocsBasePath); pos >= 0 {
+		p = p[:pos]
+	}
+	p = path.Clean("/" + p)
+	if !strings.HasSuffix(p, "/") {
+		p += "/"
+	}
+
+	result := &url.URL{
+		Scheme: strings.ToLower(u.Scheme),
+		Host:   strings.ToLower(u.Host),
+		Path:   p,
+	}
+	result, _ = internal.CanonicalizeUrl(result)
+	return result
 }
 
 func (c *Capabilities) loadCapabilities(ctx context.Context, u *url.URL) (api.StringMap, bool, error) {
-	key := c.getKeyForUrl(u)
-	entry, valid := c.getCapabilities(key)
+	baseUrl := getBaseUrl(u)
+	entry, valid := c.getCapabilities(baseUrl.String())
 	if valid {
 		return entry.GetCapabilities(), true, nil
 	}
 
-	updated, err := entry.update(ctx, u, c.getNow())
+	updated, err := entry.update(ctx, baseUrl, c.getNow())
 	if err != nil {
 		return nil, false, err
 	}
@@ -464,7 +541,6 @@ func (c *Capabilities) GetStringConfig(ctx context.Context, u *url.URL, group, k
 }
 
 func (c *Capabilities) InvalidateCapabilities(u *url.URL) {
-	key := c.getKeyForUrl(u)
-
-	c.invalidateCapabilities(key)
+	baseUrl := getBaseUrl(u)
+	c.invalidateCapabilities(baseUrl.String())
 }

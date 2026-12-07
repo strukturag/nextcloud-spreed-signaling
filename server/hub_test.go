@@ -43,6 +43,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -78,6 +79,7 @@ import (
 const (
 	testDefaultUserId   = "test-userid"
 	authAnonymousUserId = "anonymous-userid"
+	authInvalidUserId   = "invalid-userid"
 
 	testTimeout = 10 * time.Second
 )
@@ -422,6 +424,11 @@ func processAuthRequest(t *testing.T, w http.ResponseWriter, r *http.Request, re
 		params.UserId = testDefaultUserId
 	case authAnonymousUserId:
 		params.UserId = ""
+	case authInvalidUserId:
+		return &talk.BackendClientResponse{
+			Type:  "error",
+			Error: api.NewError("invalid_ticket", "The passed ticket is invalid."),
+		}
 	}
 
 	response := &talk.BackendClientResponse{
@@ -628,11 +635,18 @@ type testAuthToken struct {
 }
 
 var (
+	// authTokensMu serializes creating auth tokens, the capabilities handlers
+	// of different test servers might request them concurrently.
+	authTokensMu sync.Mutex
+	// +checklocks:authTokensMu
 	authTokens test.Storage[testAuthToken]
 )
 
 func ensureAuthTokens(t *testing.T) (string, string) {
 	require := require.New(t)
+
+	authTokensMu.Lock()
+	defer authTokensMu.Unlock()
 
 	if tokens, found := authTokens.Get(t); found {
 		return tokens.PrivateKey, tokens.PublicKey
@@ -1755,6 +1769,70 @@ func TestClientHelloResumeThrottle(t *testing.T) {
 	require.NoError(client.SendHelloResume("this-is-invalid"))
 
 	client.RunUntilError(ctx, "no_such_session") //nolint
+}
+
+func TestClientHelloV1Throttle(t *testing.T) {
+	t.Parallel()
+	require := require.New(t)
+	assert := assert.New(t)
+	hub, _, router, server := CreateHubForTest(t)
+
+	var authRequests atomic.Int32
+	router.Use(func(next http.Handler) http.Handler {
+		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if strings.HasSuffix(r.URL.Path, "/signaling/backend") {
+				authRequests.Add(1)
+			}
+			next.ServeHTTP(w, r)
+		})
+	})
+
+	timing := &throttlerTiming{
+		t:   t,
+		now: time.Now(),
+	}
+	throttler, err := async.NewCustomMemoryThrottler(timing.getNow, timing.doDelay)
+	require.NoError(err)
+	t.Cleanup(func() {
+		throttler.Close()
+	})
+	hub.throttler = throttler
+
+	ctx, cancel := context.WithTimeout(context.Background(), testTimeout)
+	defer cancel()
+
+	// Successful logins are not throttled.
+	timing.expectedSleep = 0
+	client, hello := NewTestClientWithHello(ctx, t, server, hub, testDefaultUserId)
+	assert.Equal(testDefaultUserId, hello.Hello.UserId)
+	client.CloseWithBye()
+	assert.EqualValues(1, authRequests.Load())
+
+	// Rejected logins are throttled with increasing delays.
+	client = NewTestClient(t, server, hub)
+	defer client.CloseWithBye()
+
+	delay := 100 * time.Millisecond
+	for i := range 10 {
+		timing.expectedSleep = delay
+		require.NoError(client.SendHelloV1(authInvalidUserId))
+		client.RunUntilError(ctx, "invalid_ticket") // nolint
+		assert.EqualValues(i+2, authRequests.Load())
+		delay = min(delay*2, 25*time.Second)
+	}
+
+	// Further requests are blocked without contacting the backend.
+	require.NoError(client.SendHelloV1(testDefaultUserId))
+	client.RunUntilError(ctx, TooManyRequests.Code) // nolint
+	assert.EqualValues(11, authRequests.Load())
+
+	// Requests are allowed again after the bruteforce threshold.
+	timing.now = timing.now.Add(31 * time.Minute)
+	require.NoError(client.SendHelloV1(testDefaultUserId))
+	if hello, ok := client.RunUntilHello(ctx); ok {
+		assert.Equal(testDefaultUserId, hello.Hello.UserId)
+	}
+	assert.EqualValues(12, authRequests.Load())
 }
 
 func TestClientHelloResumeExpired(t *testing.T) {
