@@ -146,6 +146,27 @@ func TestHelloClientMessage(t *testing.T) {
 			Version:  HelloVersionV1,
 			ResumeId: "the-resume-id",
 		},
+		&HelloClientMessage{
+			Version: HelloVersionV1,
+			Auth: &HelloClientMessageAuth{
+				Params: json.RawMessage("{}"),
+				Url:    "https://domain.invalid/nextcloud/",
+			},
+		},
+		&HelloClientMessage{
+			Version: HelloVersionV1,
+			Auth: &HelloClientMessageAuth{
+				Params: json.RawMessage("{}"),
+				Url:    "https://domain.invalid/nextcloud/ocs/v2.php/apps/spreed/api/v3/signaling/backend",
+			},
+		},
+		&HelloClientMessage{
+			Version: HelloVersionV1,
+			Auth: &HelloClientMessageAuth{
+				Params: json.RawMessage("{}"),
+				Url:    "https://domain.invalid/next..cloud/.well-known/",
+			},
+		},
 		// Hello version 2
 		&HelloClientMessage{
 			Version: HelloVersionV2,
@@ -216,6 +237,83 @@ func TestHelloClientMessage(t *testing.T) {
 		&HelloClientMessage{
 			Version: HelloVersionV1,
 			Auth: &HelloClientMessageAuth{
+				Params: json.RawMessage("{}"),
+				Url:    "https://domain.invalid/bar/../foo/",
+			},
+		},
+		&HelloClientMessage{
+			Version: HelloVersionV1,
+			Auth: &HelloClientMessageAuth{
+				Params: json.RawMessage("{}"),
+				Url:    "https://domain.invalid/bar/..",
+			},
+		},
+		&HelloClientMessage{
+			Version: HelloVersionV1,
+			Auth: &HelloClientMessageAuth{
+				Params: json.RawMessage("{}"),
+				Url:    "https://domain.invalid/bar/./foo/",
+			},
+		},
+		&HelloClientMessage{
+			Version: HelloVersionV1,
+			Auth: &HelloClientMessageAuth{
+				Params: json.RawMessage("{}"),
+				Url:    "https://domain.invalid/bar/%2e%2e/foo/",
+			},
+		},
+		&HelloClientMessage{
+			Version: HelloVersionV1,
+			Auth: &HelloClientMessageAuth{
+				Params: json.RawMessage("{}"),
+				Url:    "https://domain.invalid/bar/%2E%2E%2Ffoo/",
+			},
+		},
+		&HelloClientMessage{
+			Version: HelloVersionV1,
+			Auth: &HelloClientMessageAuth{
+				Params: json.RawMessage("{}"),
+				Url:    "https://domain.invalid/bar/..%5cfoo/",
+			},
+		},
+		&HelloClientMessage{
+			Version: HelloVersionV1,
+			Auth: &HelloClientMessageAuth{
+				Params: json.RawMessage("{}"),
+				Url:    "https://domain.invalid/bar/..\\foo/",
+			},
+		},
+		&HelloClientMessage{
+			Version: HelloVersionV1,
+			Auth: &HelloClientMessageAuth{
+				Params: json.RawMessage("{}"),
+				Url:    "https://domain.invalid/../ocs/v2.php/apps/spreed/api/v3/signaling/backend",
+			},
+		},
+		&HelloClientMessage{
+			Version: HelloVersionV1,
+			Auth: &HelloClientMessageAuth{
+				Params: json.RawMessage("{}"),
+				Url:    "https://domain.invalid/foo?bar",
+			},
+		},
+		&HelloClientMessage{
+			Version: HelloVersionV1,
+			Auth: &HelloClientMessageAuth{
+				Params: json.RawMessage("{}"),
+				Url:    "https://domain.invalid/foo/?",
+			},
+		},
+		&HelloClientMessage{
+			Version: HelloVersionV1,
+			Auth: &HelloClientMessageAuth{
+				Params: json.RawMessage("{}"),
+				Url:    "https://user:pass@domain.invalid/foo/",
+			},
+		},
+		&HelloClientMessage{
+			Version: HelloVersionV1,
+			Auth: &HelloClientMessageAuth{
 				Type:   "internal",
 				Params: json.RawMessage("xyz"), // Invalid JSON.
 			},
@@ -238,6 +336,21 @@ func TestHelloClientMessage(t *testing.T) {
 			Auth: &HelloClientMessageAuth{
 				Params: tokenAuthParams,
 				Url:    "invalid-url",
+			},
+		},
+		&HelloClientMessage{
+			Version: HelloVersionV2,
+			Auth: &HelloClientMessageAuth{
+				Params: tokenAuthParams,
+				Url:    "https://domain.invalid/bar/../foo/",
+			},
+		},
+		&HelloClientMessage{
+			Version: HelloVersionV2,
+			Auth: &HelloClientMessageAuth{
+				Type:   HelloClientTypeFederation,
+				Params: tokenAuthParams,
+				Url:    "https://domain.invalid/bar/../foo/",
 			},
 		},
 		&HelloClientMessage{
@@ -286,6 +399,33 @@ func TestHelloClientMessage(t *testing.T) {
 	}
 	assert := assert.New(t)
 	assert.Error(msg.CheckValid())
+}
+
+func TestHelloClientMessageAuthUrl(t *testing.T) {
+	t.Parallel()
+	assert := assert.New(t)
+
+	testcases := map[string]string{
+		"https://domain.invalid":               "https://domain.invalid/",
+		"https://domain.invalid/":              "https://domain.invalid/",
+		"https://domain.invalid:443/nextcloud": "https://domain.invalid/nextcloud/",
+		"https://domain.invalid//nextcloud//":  "https://domain.invalid/nextcloud/",
+		"https://domain.invalid/nextcloud//ocs/v2.php/apps/spreed/api/v3/signaling/backend": "https://domain.invalid/nextcloud/",
+		"https://domain.invalid/next%20cloud/":                                              "https://domain.invalid/next%20cloud/",
+	}
+	for url, expected := range testcases {
+		msg := &HelloClientMessage{
+			Version: HelloVersionV1,
+			Auth: &HelloClientMessageAuth{
+				Params: json.RawMessage("{}"),
+				Url:    url,
+			},
+		}
+		if assert.NoError(msg.CheckValid(), "failed for %s", url) {
+			assert.Equal(expected, msg.Auth.Url, "failed for %s", url)
+			assert.Equal(expected, msg.Auth.ParsedUrl.String(), "failed for %s", url)
+		}
+	}
 }
 
 func TestMessageClientMessage(t *testing.T) {

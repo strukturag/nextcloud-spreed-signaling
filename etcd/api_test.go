@@ -72,49 +72,63 @@ func TestValidateBackendInformationEtcd(t *testing.T) {
 				Secret: "verysecret",
 				Url:    "https://foo:443",
 			},
-			expectedUrls: []string{"https://foo"},
+			expectedUrls: []string{"https://foo/"},
 		},
 		{
 			b: BackendInformationEtcd{
 				Secret: "verysecret",
 				Urls:   []string{"https://foo:443"},
 			},
-			expectedUrls: []string{"https://foo"},
+			expectedUrls: []string{"https://foo/"},
 		},
 		{
 			b: BackendInformationEtcd{
 				Secret: "verysecret",
 				Url:    "https://foo:8443",
 			},
-			expectedUrls: []string{"https://foo:8443"},
+			expectedUrls: []string{"https://foo:8443/"},
 		},
 		{
 			b: BackendInformationEtcd{
 				Secret: "verysecret",
 				Urls:   []string{"https://foo:8443"},
 			},
-			expectedUrls: []string{"https://foo:8443"},
+			expectedUrls: []string{"https://foo:8443/"},
 		},
 		{
 			b: BackendInformationEtcd{
 				Secret: "verysecret",
 				Urls:   []string{"https://foo", "https://bar", "https://foo"},
 			},
-			expectedUrls: []string{"https://bar", "https://foo"},
+			expectedUrls: []string{"https://bar/", "https://foo/"},
 		},
 		{
 			b: BackendInformationEtcd{
 				Secret: "verysecret",
 				Urls:   []string{"https://foo", "https://bar", "https://foo:443", "https://zaz"},
 			},
-			expectedUrls: []string{"https://bar", "https://foo", "https://zaz"},
+			expectedUrls: []string{"https://bar/", "https://foo/", "https://zaz/"},
 		},
 		{
 			b: BackendInformationEtcd{
 				Secret: "verysecret",
 				Urls:   []string{"https://foo:443", "https://bar", "https://foo", "https://zaz"},
 			},
-			expectedUrls: []string{"https://bar", "https://foo", "https://zaz"},
+			expectedUrls: []string{"https://bar/", "https://foo/", "https://zaz/"},
+		},
+		{
+			b: BackendInformationEtcd{
+				Secret: "verysecret",
+				Url:    "https://foo/nextcloud",
+			},
+			expectedUrls: []string{"https://foo/nextcloud/"},
+		},
+		{
+			b: BackendInformationEtcd{
+				Secret: "verysecret",
+				Urls:   []string{"https://foo/nextcloud", "https://foo/nextcloud/", "https://bar/"},
+			},
+			expectedUrls: []string{"https://bar/", "https://foo/nextcloud/"},
 		},
 	}
 

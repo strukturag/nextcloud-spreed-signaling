@@ -488,6 +488,29 @@ type HelloClientMessage struct {
 	Auth *HelloClientMessageAuth `json:"auth,omitempty"`
 }
 
+// checkHelloAuthUrl validates the backend url sent by a client in a "hello"
+// request. The url is used to look up the backend by prefix and to build the
+// requests to it, so it must not contain anything that could be resolved to a
+// different location by the receiving webserver.
+func checkHelloAuthUrl(u *url.URL) error {
+	if u.User != nil {
+		return errors.New("url must not contain user information")
+	}
+	if u.RawQuery != "" || u.ForceQuery {
+		return errors.New("url must not contain a query")
+	}
+	// The path is decoded, so this also catches encoded dot segments. Some
+	// webservers also treat backslashes as path separators.
+	for segment := range strings.FieldsFuncSeq(u.Path, func(r rune) bool {
+		return r == '/' || r == '\\'
+	}) {
+		if segment == "." || segment == ".." {
+			return errors.New("url must not contain relative path segments")
+		}
+	}
+	return nil
+}
+
 func (m *HelloClientMessage) CheckValid() error {
 	if m.Version != HelloVersionV1 && m.Version != HelloVersionV2 {
 		return InvalidHelloVersion
@@ -516,7 +539,16 @@ func (m *HelloClientMessage) CheckValid() error {
 
 			if u, err := url.ParseRequestURI(m.Auth.Url); err != nil {
 				return err
+			} else if err := checkHelloAuthUrl(u); err != nil {
+				return err
 			} else {
+				// Collapse duplicate slashes, so the backend is looked up with the
+				// same url that is used to build the requests to it later.
+				if cleaned := u.JoinPath(); cleaned.String() != u.String() {
+					u = cleaned
+					m.Auth.Url = u.String()
+				}
+
 				var changed bool
 				if u, changed = internal.CanonicalizeUrl(u); changed {
 					m.Auth.Url = u.String()

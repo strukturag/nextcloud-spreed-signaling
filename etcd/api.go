@@ -74,6 +74,17 @@ type BackendInformationEtcd struct {
 	SessionLimit uint64 `json:"sessionlimit,omitempty"`
 }
 
+// withTrailingSlash makes sure the given url ends with a slash so it can be
+// used for prefix checks without matching other paths (e.g. "/nextcloud"
+// must not match "/nextcloud-other/").
+func withTrailingSlash(u string) string {
+	if u == "" || u[len(u)-1] == '/' {
+		return u
+	}
+
+	return u + "/"
+}
+
 func (p *BackendInformationEtcd) CheckValid() (err error) {
 	if p.Secret == "" {
 		return errors.New("secret missing")
@@ -85,6 +96,7 @@ func (p *BackendInformationEtcd) CheckValid() (err error) {
 		seen := make(map[string]bool)
 		outIdx := 0
 		for _, u := range p.Urls {
+			u = withTrailingSlash(u)
 			parsedUrl, err := url.Parse(u)
 			if err != nil {
 				return fmt.Errorf("invalid url %s: %w", u, err)
@@ -107,6 +119,7 @@ func (p *BackendInformationEtcd) CheckValid() (err error) {
 			p.Urls = p.Urls[:outIdx]
 		}
 	} else if p.Url != "" {
+		p.Url = withTrailingSlash(p.Url)
 		parsedUrl, err := url.Parse(p.Url)
 		if err != nil {
 			return fmt.Errorf("invalid url: %w", err)
