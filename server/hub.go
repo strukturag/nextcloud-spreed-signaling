@@ -1579,16 +1579,34 @@ func (h *Hub) processHelloV1(ctx context.Context, client ClientWithSession, mess
 		return nil, nil, InvalidBackendUrl
 	}
 
+	// Clients sending invalid tickets are throttled to prevent them from
+	// flooding the backend with auth requests.
+	throttleCtx := log.NewLoggerContext(ctx, h.logger)
+	throttle, err := h.throttler.CheckBruteforce(throttleCtx, client.RemoteAddr(), "HelloV1")
+	if err == async.ErrBruteforceDetected {
+		return nil, nil, TooManyRequests
+	} else if err != nil {
+		h.logger.Printf("Error checking for bruteforce: %s", err)
+		return nil, nil, err
+	}
+
 	url = url.JoinPath(PathToOcsSignalingBackend)
 
 	// Run in timeout context to prevent blocking too long.
-	ctx, cancel := context.WithTimeout(ctx, h.getBackendTimeout())
+	requestCtx, cancel := context.WithTimeout(ctx, h.getBackendTimeout())
 	defer cancel()
 
 	var auth talk.BackendClientResponse
 	request := talk.NewBackendClientAuthRequest(message.Hello.Auth.Params)
-	if err := h.backend.PerformJSONRequest(ctx, url, request, &auth); err != nil {
+	if err := h.backend.PerformJSONRequest(requestCtx, url, request, &auth); err != nil {
+		// Errors while performing the request are not the fault of the client,
+		// so they are not throttled.
 		return nil, nil, err
+	}
+
+	if auth.Type != "auth" {
+		// The backend rejected the auth request.
+		throttle(throttleCtx)
 	}
 
 	// TODO(jojo): Validate response
