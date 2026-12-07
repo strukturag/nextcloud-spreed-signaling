@@ -628,11 +628,18 @@ type testAuthToken struct {
 }
 
 var (
+	// authTokensMu serializes creating auth tokens, the capabilities handlers
+	// of different test servers might request them concurrently.
+	authTokensMu sync.Mutex
+	// +checklocks:authTokensMu
 	authTokens test.Storage[testAuthToken]
 )
 
 func ensureAuthTokens(t *testing.T) (string, string) {
 	require := require.New(t)
+
+	authTokensMu.Lock()
+	defer authTokensMu.Unlock()
 
 	if tokens, found := authTokens.Get(t); found {
 		return tokens.PrivateKey, tokens.PublicKey

@@ -600,3 +600,152 @@ func TestConcurrentExpired(t *testing.T) {
 	assert.EqualValues(1, numFetched.Load())
 	assert.EqualValues(count-1, numCached.Load())
 }
+
+func TestCapabilitiesBaseUrl(t *testing.T) {
+	t.Parallel()
+	testcases := []struct {
+		url      string
+		expected string
+	}{
+		{"https://domain.invalid", "https://domain.invalid/"},
+		{"https://domain.invalid/", "https://domain.invalid/"},
+		{"https://Domain.Invalid:443/", "https://domain.invalid/"},
+		{"https://domain.invalid:8443/", "https://domain.invalid:8443/"},
+		{"https://user:pass@domain.invalid/?foo=bar#baz", "https://domain.invalid/"},
+		{"https://domain.invalid/nextcloud", "https://domain.invalid/nextcloud/"},
+		{"https://domain.invalid/nextcloud/", "https://domain.invalid/nextcloud/"},
+		{"https://domain.invalid/nextcloud/?foo=bar", "https://domain.invalid/nextcloud/"},
+		{"https://domain.invalid/nextcloud/../other/", "https://domain.invalid/other/"},
+		{"https://domain.invalid/../../", "https://domain.invalid/"},
+		{"https://domain.invalid/ocs/v2.php", "https://domain.invalid/"},
+		{"https://domain.invalid/ocs/v2.php/apps/spreed/api/v3/signaling/backend", "https://domain.invalid/"},
+		{"https://domain.invalid/nextcloud/ocs/v2.php/apps/spreed/api/v3/signaling/backend", "https://domain.invalid/nextcloud/"},
+		{"https://domain.invalid/nextcloud/ocs/v2.php.foo/", "https://domain.invalid/nextcloud/ocs/v2.php.foo/"},
+	}
+
+	for _, tc := range testcases {
+		u, err := url.Parse(tc.url)
+		require.NoError(t, err, "invalid url %s", tc.url)
+		assert.Equal(t, tc.expected, getBaseUrl(u).String(), "failed for %s", tc.url)
+	}
+}
+
+func TestCapabilitiesSameInstance(t *testing.T) {
+	t.Parallel()
+	logger := logtest.NewLoggerForTest(t)
+	ctx := log.NewLoggerContext(t.Context(), logger)
+	assert := assert.New(t)
+	require := require.New(t)
+	var called atomic.Uint32
+	u, capabilities := NewCapabilitiesForTestWithCallback(t, func(cr *CapabilitiesResponse, w http.ResponseWriter) error {
+		called.Add(1)
+		return nil
+	})
+
+	ctx, cancel := context.WithTimeout(ctx, testTimeout)
+	defer cancel()
+
+	urls := []string{
+		u.String(),
+		u.String() + "/",
+		u.String() + "/?foo=bar",
+		u.String() + "/foo/../",
+		u.String() + "/ocs/v2.php/apps/spreed/api/v3/signaling/backend",
+		u.String() + "/ocs/v2.php/apps/spreed/api/v3/signaling/backend?foo=bar",
+	}
+	for _, s := range urls {
+		parsed, err := url.Parse(s)
+		require.NoError(err)
+		assert.True(capabilities.HasCapabilityFeature(ctx, parsed, "foo"), "failed for %s", s)
+	}
+
+	assert.EqualValues(1, called.Load())
+
+	capabilities.mu.RLock()
+	defer capabilities.mu.RUnlock()
+	assert.Len(capabilities.entries, 1)
+}
+
+func TestCapabilitiesMaxEntries(t *testing.T) {
+	t.Parallel()
+	logger := logtest.NewLoggerForTest(t)
+	ctx := log.NewLoggerContext(t.Context(), logger)
+	assert := assert.New(t)
+	require := require.New(t)
+	u, capabilities := NewCapabilitiesForTest(t)
+
+	maxEntries := 2
+	capabilities.mu.Lock()
+	capabilities.maxEntries = maxEntries
+	capabilities.mu.Unlock()
+
+	ctx, cancel := context.WithTimeout(ctx, testTimeout)
+	defer cancel()
+
+	now := time.Now()
+	SetCapabilitiesGetNow(t, capabilities, func() time.Time {
+		return now
+	})
+
+	assert.True(capabilities.HasCapabilityFeature(ctx, u, "foo"))
+	for i := range 5 {
+		// Use a different time for each request so the least recently used
+		// entry is well-defined.
+		now = now.Add(time.Second)
+		// The test server doesn't serve capabilities for these paths.
+		other := u.JoinPath(fmt.Sprintf("other%d", i))
+		assert.False(capabilities.HasCapabilityFeature(ctx, other, "foo"))
+
+		now = now.Add(time.Second)
+		// Keep the main entry in use.
+		assert.True(capabilities.HasCapabilityFeature(ctx, u, "foo"))
+
+		capabilities.mu.RLock()
+		assert.LessOrEqual(len(capabilities.entries), maxEntries)
+		_, found := capabilities.entries[getBaseUrl(u).String()]
+		assert.True(found, "main entry should not have been removed")
+		capabilities.mu.RUnlock()
+	}
+
+	capabilities.mu.RLock()
+	defer capabilities.mu.RUnlock()
+	require.Len(capabilities.entries, maxEntries)
+	_, found := capabilities.entries[getBaseUrl(u.JoinPath("other4")).String()]
+	assert.True(found, "most recent entry should be cached")
+}
+
+func TestCapabilitiesExpireIdle(t *testing.T) {
+	t.Parallel()
+	logger := logtest.NewLoggerForTest(t)
+	ctx := log.NewLoggerContext(t.Context(), logger)
+	assert := assert.New(t)
+	u, capabilities := NewCapabilitiesForTest(t)
+
+	ctx, cancel := context.WithTimeout(ctx, testTimeout)
+	defer cancel()
+
+	now := time.Now()
+	SetCapabilitiesGetNow(t, capabilities, func() time.Time {
+		return now
+	})
+
+	other := u.JoinPath("other")
+	assert.False(capabilities.HasCapabilityFeature(ctx, other, "foo"))
+	capabilities.InvalidateCapabilities(other)
+
+	capabilities.mu.RLock()
+	assert.Len(capabilities.entries, 1)
+	assert.Len(capabilities.nextInvalidate, 1)
+	capabilities.mu.RUnlock()
+
+	now = now.Add(maxCapabilitiesIdleTime + time.Second)
+	assert.True(capabilities.HasCapabilityFeature(ctx, u, "foo"))
+
+	capabilities.mu.RLock()
+	defer capabilities.mu.RUnlock()
+	if assert.Len(capabilities.entries, 1) {
+		_, found := capabilities.entries[getBaseUrl(u).String()]
+		assert.True(found)
+	}
+	assert.Empty(capabilities.nextInvalidate)
+}
