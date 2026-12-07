@@ -540,11 +540,17 @@ func TestBackendConfiguration_EtcdCompat(t *testing.T) {
 	require.NoError(storage.WaitForInitialized(ctx))
 
 	if backends := sortBackends(cfg.GetBackends()); assert.Len(backends, 1) &&
-		assert.Equal([]string{url1}, backends[0].Urls()) &&
+		assert.Equal([]string{url1 + "/"}, backends[0].Urls()) &&
 		assert.Equal(initialSecret1, string(backends[0].Secret())) {
 		if backend := cfg.GetBackend(mustParse(url1)); assert.NotNil(backend) {
 			assert.Equal(backends[0], backend)
 		}
+		if backend := cfg.GetBackend(mustParse(url1 + "/sub/")); assert.NotNil(backend) {
+			assert.Equal(backends[0], backend)
+		}
+		// Other paths with the same prefix must not match.
+		assert.Nil(cfg.GetBackend(mustParse(url1 + "bar/")))
+		assert.Nil(cfg.GetBackend(mustParse(url1 + "-other")))
 	}
 
 	test.DrainWakeupChannel(ch)
@@ -552,7 +558,7 @@ func TestBackendConfiguration_EtcdCompat(t *testing.T) {
 	<-ch
 	assert.Equal(1, stats.value)
 	if backends := sortBackends(cfg.GetBackends()); assert.Len(backends, 1) &&
-		assert.Equal([]string{url1}, backends[0].Urls()) &&
+		assert.Equal([]string{url1 + "/"}, backends[0].Urls()) &&
 		assert.Equal(secret1, string(backends[0].Secret())) {
 		if backend := cfg.GetBackend(mustParse(url1)); assert.NotNil(backend) {
 			assert.Equal(backends[0], backend)
@@ -567,9 +573,9 @@ func TestBackendConfiguration_EtcdCompat(t *testing.T) {
 	<-ch
 	assert.Equal(2, stats.value)
 	if backends := sortBackends(cfg.GetBackends()); assert.Len(backends, 2) &&
-		assert.Equal([]string{url1}, backends[0].Urls()) &&
+		assert.Equal([]string{url1 + "/"}, backends[0].Urls()) &&
 		assert.Equal(secret1, string(backends[0].Secret())) &&
-		assert.Equal([]string{url2}, backends[1].Urls()) &&
+		assert.Equal([]string{url2 + "/"}, backends[1].Urls()) &&
 		assert.Equal(secret2, string(backends[1].Secret())) {
 		if backend := cfg.GetBackend(mustParse(url1)); assert.NotNil(backend) {
 			assert.Equal(backends[0], backend)
@@ -586,11 +592,11 @@ func TestBackendConfiguration_EtcdCompat(t *testing.T) {
 	<-ch
 	assert.Equal(3, stats.value)
 	if backends := sortBackends(cfg.GetBackends()); assert.Len(backends, 3) &&
-		assert.Equal([]string{url1}, backends[0].Urls()) &&
+		assert.Equal([]string{url1 + "/"}, backends[0].Urls()) &&
 		assert.Equal(secret1, string(backends[0].Secret())) &&
-		assert.Equal([]string{url2}, backends[1].Urls()) &&
+		assert.Equal([]string{url2 + "/"}, backends[1].Urls()) &&
 		assert.Equal(secret2, string(backends[1].Secret())) &&
-		assert.Equal([]string{url3}, backends[2].Urls()) &&
+		assert.Equal([]string{url3 + "/"}, backends[2].Urls()) &&
 		assert.Equal(secret3, string(backends[2].Secret())) {
 		if backend := cfg.GetBackend(mustParse(url1)); assert.NotNil(backend) {
 			assert.Equal(backends[0], backend)
@@ -606,9 +612,9 @@ func TestBackendConfiguration_EtcdCompat(t *testing.T) {
 	<-ch
 	assert.Equal(2, stats.value)
 	if backends := sortBackends(cfg.GetBackends()); assert.Len(backends, 2) {
-		assert.Equal([]string{url2}, backends[0].Urls())
+		assert.Equal([]string{url2 + "/"}, backends[0].Urls())
 		assert.Equal(secret2, string(backends[0].Secret()))
-		assert.Equal([]string{url3}, backends[1].Urls())
+		assert.Equal([]string{url3 + "/"}, backends[1].Urls())
 		assert.Equal(secret3, string(backends[1].Secret()))
 	}
 
@@ -617,7 +623,7 @@ func TestBackendConfiguration_EtcdCompat(t *testing.T) {
 	<-ch
 	assert.Equal(1, stats.value)
 	if backends := sortBackends(cfg.GetBackends()); assert.Len(backends, 1) {
-		assert.Equal([]string{url3}, backends[0].Urls())
+		assert.Equal([]string{url3 + "/"}, backends[0].Urls())
 		assert.Equal(secret3, string(backends[0].Secret()))
 	}
 
@@ -791,7 +797,7 @@ func TestBackendConfiguration_EtcdChangeUrls(t *testing.T) {
 
 	assert.Equal(1, stats.value)
 	if backends := sortBackends(cfg.GetBackends()); assert.Len(backends, 1) &&
-		assert.Equal([]string{url1}, backends[0].Urls()) &&
+		assert.Equal([]string{url1 + "/"}, backends[0].Urls()) &&
 		assert.Equal(initialSecret1, string(backends[0].Secret())) {
 		if backend := cfg.GetBackend(mustParse(url1)); assert.NotNil(backend) {
 			assert.Equal(backends[0], backend)
@@ -805,7 +811,7 @@ func TestBackendConfiguration_EtcdChangeUrls(t *testing.T) {
 	<-ch
 	assert.Equal(1, stats.value)
 	if backends := sortBackends(cfg.GetBackends()); assert.Len(backends, 1) &&
-		assert.Equal([]string{url2, url1}, backends[0].Urls()) &&
+		assert.Equal([]string{url2 + "/", url1 + "/"}, backends[0].Urls()) &&
 		assert.Equal(secret1, string(backends[0].Secret())) {
 		if backend := cfg.GetBackend(mustParse(url1)); assert.NotNil(backend) {
 			assert.Equal(backends[0], backend)
@@ -825,9 +831,9 @@ func TestBackendConfiguration_EtcdChangeUrls(t *testing.T) {
 	<-ch
 	assert.Equal(2, stats.value)
 	if backends := sortBackends(cfg.GetBackends()); assert.Len(backends, 2) &&
-		assert.Equal([]string{url2, url1}, backends[0].Urls()) &&
+		assert.Equal([]string{url2 + "/", url1 + "/"}, backends[0].Urls()) &&
 		assert.Equal(secret1, string(backends[0].Secret())) &&
-		assert.Equal([]string{url3, url4}, backends[1].Urls()) &&
+		assert.Equal([]string{url3 + "/", url4 + "/"}, backends[1].Urls()) &&
 		assert.Equal(secret3, string(backends[1].Secret())) {
 		if backend := cfg.GetBackend(mustParse(url1)); assert.NotNil(backend) {
 			assert.Equal(backends[0], backend)
@@ -845,7 +851,7 @@ func TestBackendConfiguration_EtcdChangeUrls(t *testing.T) {
 	<-ch
 	assert.Equal(1, stats.value)
 	if backends := sortBackends(cfg.GetBackends()); assert.Len(backends, 1) {
-		assert.Equal([]string{url3, url4}, backends[0].Urls())
+		assert.Equal([]string{url3 + "/", url4 + "/"}, backends[0].Urls())
 		assert.Equal(secret3, string(backends[0].Secret()))
 	}
 
