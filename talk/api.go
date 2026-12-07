@@ -109,6 +109,36 @@ type BackendServerRoomRequest struct {
 	ReceivedTime int64 `json:"received,omitempty"`
 }
 
+// CheckValid returns an error if the type-specific object that is needed to
+// process the request is missing. Unknown types are not checked here.
+func (r *BackendServerRoomRequest) CheckValid() error {
+	var missing bool
+	switch r.Type {
+	case "invite":
+		missing = r.Invite == nil
+	case "disinvite":
+		missing = r.Disinvite == nil
+	case "update":
+		missing = r.Update == nil
+	case "incall":
+		missing = r.InCall == nil
+	case "participants":
+		missing = r.Participants == nil
+	case "message":
+		missing = r.Message == nil
+	case "switchto":
+		missing = r.SwitchTo == nil
+	case "dialout":
+		missing = r.Dialout == nil
+	case "transient":
+		missing = r.Transient == nil
+	}
+	if missing {
+		return fmt.Errorf("%s missing", r.Type)
+	}
+	return nil
+}
+
 type BackendRoomInviteRequest struct {
 	UserIds    []string        `json:"userids,omitempty"`
 	Properties json.RawMessage `json:"properties,omitempty"`

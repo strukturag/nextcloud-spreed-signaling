@@ -74,3 +74,41 @@ func TestValidNumbers(t *testing.T) {
 		assert.False(isValidNumber(number), "number %s should not be valid", number)
 	}
 }
+
+var roomRequestTypesWithObject = []string{
+	"invite",
+	"disinvite",
+	"update",
+	"incall",
+	"participants",
+	"message",
+	"switchto",
+	"dialout",
+}
+
+func TestBackendServerRoomRequest_CheckValid(t *testing.T) {
+	t.Parallel()
+	for _, requestType := range roomRequestTypesWithObject {
+		request := &BackendServerRoomRequest{Type: requestType}
+		assert.Error(t, request.CheckValid(), "type %s", requestType)
+	}
+
+	valid := []*BackendServerRoomRequest{
+		{Type: "invite", Invite: &BackendRoomInviteRequest{}},
+		{Type: "disinvite", Disinvite: &BackendRoomDisinviteRequest{}},
+		{Type: "update", Update: &BackendRoomUpdateRequest{}},
+		{Type: "delete", Delete: &BackendRoomDeleteRequest{}},
+		// "delete" never reads its object, keep accepting it without one.
+		{Type: "delete"},
+		{Type: "incall", InCall: &BackendRoomInCallRequest{}},
+		{Type: "participants", Participants: &BackendRoomParticipantsRequest{}},
+		{Type: "message", Message: &BackendRoomMessageRequest{}},
+		{Type: "switchto", SwitchTo: &BackendRoomSwitchToMessageRequest{}},
+		{Type: "dialout", Dialout: &BackendRoomDialoutRequest{}},
+		// Unknown types are rejected by the handler, not here.
+		{Type: "unknown"},
+	}
+	for _, request := range valid {
+		assert.NoError(t, request.CheckValid(), "type %s", request.Type)
+	}
+}
