@@ -2199,10 +2199,11 @@ func Test_FederationCloseWithBrokenConnection(t *testing.T) {
 	remoteSession.Close()
 }
 
-func createFederationSignalingAuthTokenForTest(t *testing.T, key any, issuedAt time.Time, expiresAt time.Time, signalingUrl string, nextcloudUrl string) string {
+func createFederationSignalingAuthTokenForTest(t *testing.T, key any, issuer string, issuedAt time.Time, expiresAt time.Time, signalingUrl string, nextcloudUrl string) string {
 	t.Helper()
 	claims := &api.RoomFederationAuthClaimsV1{
 		RegisteredClaims: jwt.RegisteredClaims{
+			Issuer:  issuer,
 			Subject: signalingUrl,
 		},
 		NextcloudUrl: nextcloudUrl,
@@ -2223,15 +2224,15 @@ func createFederationSignalingAuthTokenForTest(t *testing.T, key any, issuedAt t
 func Test_FederationSignalingAuth(t *testing.T) {
 	t.Parallel()
 
-	type authFunc func(t *testing.T, server1 *httptest.Server) *api.RoomFederationAuthMessage
+	type authFunc func(t *testing.T, server1 *httptest.Server, server2 *httptest.Server) *api.RoomFederationAuthMessage
 
 	validToken := func(signalingUrl func(*httptest.Server) string, nextcloudUrl func(*httptest.Server) string, issuedAt time.Duration, expiresAt time.Duration) authFunc {
-		return func(t *testing.T, server1 *httptest.Server) *api.RoomFederationAuthMessage {
+		return func(t *testing.T, server1 *httptest.Server, server2 *httptest.Server) *api.RoomFederationAuthMessage {
 			t.Helper()
 			now := time.Now()
 			return &api.RoomFederationAuthMessage{
 				Version: api.RoomFederationAuthVersion10,
-				Token:   createFederationSignalingAuthTokenForTest(t, getPrivateAuthToken(t), now.Add(issuedAt), now.Add(expiresAt), signalingUrl(server1), nextcloudUrl(server1)),
+				Token:   createFederationSignalingAuthTokenForTest(t, getPrivateAuthToken(t), server2.URL, now.Add(issuedAt), now.Add(expiresAt), signalingUrl(server1), nextcloudUrl(server1)),
 			}
 		}
 	}
@@ -2281,14 +2282,16 @@ func Test_FederationSignalingAuth(t *testing.T) {
 			error: "forbidden",
 		},
 		{
-			name:  "missing",
-			auth:  func(t *testing.T, server1 *httptest.Server) *api.RoomFederationAuthMessage { return nil },
+			name: "missing",
+			auth: func(t *testing.T, server1 *httptest.Server, server2 *httptest.Server) *api.RoomFederationAuthMessage {
+				return nil
+			},
 			error: "auth_missing",
 		},
 		{
 			name: "unknown_version",
-			auth: func(t *testing.T, server1 *httptest.Server) *api.RoomFederationAuthMessage {
-				auth := validToken(serverUrl, serverUrl, 0, time.Minute)(t, server1)
+			auth: func(t *testing.T, server1 *httptest.Server, server2 *httptest.Server) *api.RoomFederationAuthMessage {
+				auth := validToken(serverUrl, serverUrl, 0, time.Minute)(t, server1, server2)
 				auth.Version = "0.1"
 				return auth
 			},
@@ -2296,7 +2299,7 @@ func Test_FederationSignalingAuth(t *testing.T) {
 		},
 		{
 			name: "invalid_token",
-			auth: func(t *testing.T, server1 *httptest.Server) *api.RoomFederationAuthMessage {
+			auth: func(t *testing.T, server1 *httptest.Server, server2 *httptest.Server) *api.RoomFederationAuthMessage {
 				return &api.RoomFederationAuthMessage{
 					Version: api.RoomFederationAuthVersion10,
 					Token:   "invalid-token",
@@ -2306,13 +2309,36 @@ func Test_FederationSignalingAuth(t *testing.T) {
 		},
 		{
 			name: "wrong_key",
-			auth: func(t *testing.T, server1 *httptest.Server) *api.RoomFederationAuthMessage {
+			auth: func(t *testing.T, server1 *httptest.Server, server2 *httptest.Server) *api.RoomFederationAuthMessage {
 				key, err := rsa.GenerateKey(rand.Reader, 1024)
 				require.NoError(t, err)
 				now := time.Now()
 				return &api.RoomFederationAuthMessage{
 					Version: api.RoomFederationAuthVersion10,
-					Token:   createFederationSignalingAuthTokenForTest(t, key, now, now.Add(time.Minute), server1.URL, server1.URL),
+					Token:   createFederationSignalingAuthTokenForTest(t, key, server2.URL, now, now.Add(time.Minute), server1.URL, server1.URL),
+				}
+			},
+			error: "invalid_token",
+		},
+		{
+			name: "issuer_missing",
+			auth: func(t *testing.T, server1 *httptest.Server, server2 *httptest.Server) *api.RoomFederationAuthMessage {
+				now := time.Now()
+				return &api.RoomFederationAuthMessage{
+					Version: api.RoomFederationAuthVersion10,
+					Token:   createFederationSignalingAuthTokenForTest(t, getPrivateAuthToken(t), "", now, now.Add(time.Minute), server1.URL, server1.URL),
+				}
+			},
+			error: "invalid_token",
+		},
+		{
+			name: "issuer_other_backend",
+			auth: func(t *testing.T, server1 *httptest.Server, server2 *httptest.Server) *api.RoomFederationAuthMessage {
+				// The token must be issued by the backend of the joining session.
+				now := time.Now()
+				return &api.RoomFederationAuthMessage{
+					Version: api.RoomFederationAuthVersion10,
+					Token:   createFederationSignalingAuthTokenForTest(t, getPrivateAuthToken(t), server1.URL, now, now.Add(time.Minute), server1.URL, server1.URL),
 				}
 			},
 			error: "invalid_token",
@@ -2329,10 +2355,10 @@ func Test_FederationSignalingAuth(t *testing.T) {
 		},
 		{
 			name: "no_expiration",
-			auth: func(t *testing.T, server1 *httptest.Server) *api.RoomFederationAuthMessage {
+			auth: func(t *testing.T, server1 *httptest.Server, server2 *httptest.Server) *api.RoomFederationAuthMessage {
 				return &api.RoomFederationAuthMessage{
 					Version: api.RoomFederationAuthVersion10,
-					Token:   createFederationSignalingAuthTokenForTest(t, getPrivateAuthToken(t), time.Now(), time.Time{}, server1.URL, server1.URL),
+					Token:   createFederationSignalingAuthTokenForTest(t, getPrivateAuthToken(t), server2.URL, time.Now(), time.Time{}, server1.URL, server1.URL),
 				}
 			},
 			error: "token_expired",
@@ -2344,10 +2370,10 @@ func Test_FederationSignalingAuth(t *testing.T) {
 		},
 		{
 			name: "no_issued_at",
-			auth: func(t *testing.T, server1 *httptest.Server) *api.RoomFederationAuthMessage {
+			auth: func(t *testing.T, server1 *httptest.Server, server2 *httptest.Server) *api.RoomFederationAuthMessage {
 				return &api.RoomFederationAuthMessage{
 					Version: api.RoomFederationAuthVersion10,
-					Token:   createFederationSignalingAuthTokenForTest(t, getPrivateAuthToken(t), time.Time{}, time.Now().Add(time.Minute), server1.URL, server1.URL),
+					Token:   createFederationSignalingAuthTokenForTest(t, getPrivateAuthToken(t), server2.URL, time.Time{}, time.Now().Add(time.Minute), server1.URL, server1.URL),
 				}
 			},
 			error: "token_not_valid_yet",
@@ -2443,7 +2469,7 @@ func Test_FederationSignalingAuth(t *testing.T) {
 						NextcloudUrl: server1.URL,
 						RoomId:       roomId,
 						Token:        token,
-						Auth:         tc.auth(t, server1),
+						Auth:         tc.auth(t, server1, server2),
 					},
 				},
 			}

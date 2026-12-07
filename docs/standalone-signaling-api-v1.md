@@ -194,7 +194,8 @@ For protocol version `2.0` in the `hello` request, the `params` from the `auth`
 field must contain a `token` entry containing a [JWT](https://jwt.io/).
 
 The JWT must contain the following fields:
-- `iss`: URL of the Nextcloud server that issued the token.
+- `iss`: URL of the Nextcloud server that issued the token. This must belong to
+  the same backend as the `url` in the `auth` field.
 - `iat`: Timestamp when the token has been issued.
 - `exp`: Timestamp of the token expiration.
 - `sub`: User Id (if known).
@@ -584,7 +585,8 @@ Message format (Client -> Server):
 - If a session joins a federated room, any local room will be left.
 - If Nextcloud supports the capability `federation-signaling-auth`, the `auth`
   field must be provided inside `federation`. The token must be issued (`iss`)
-  by the Nextcloud Talk instance, subject (`sub`) must be the URL of the
+  by the Nextcloud Talk instance (i.e. the issuer must belong to the backend of
+  the session), subject (`sub`) must be the URL of the
   signaling server to connect to and `nc` the URL of the federated Nextcloud
   URL.
 
