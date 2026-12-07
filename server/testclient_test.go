@@ -31,6 +31,7 @@ import (
 	"fmt"
 	"net"
 	"net/http/httptest"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -714,6 +715,32 @@ func (c *TestClient) RunUntilErrorIs(ctx context.Context, targets ...error) bool
 	}
 
 	return false
+}
+
+// EnsureNoMessage waits until the context is done and fails if a message is
+// received that is not of one of the given types.
+func (c *TestClient) EnsureNoMessage(ctx context.Context, ignoreTypes ...string) bool {
+	for {
+		select {
+		case err := <-c.readErrorChan:
+			c.assert.NoError(err, "error reading while waiting for no message")
+			return false
+		case msg := <-c.messageChan:
+			var m api.ServerMessage
+			if !c.assert.NoError(json.Unmarshal(msg, &m), "error decoding received message") {
+				return false
+			}
+
+			if slices.Contains(ignoreTypes, m.Type) {
+				continue
+			}
+
+			c.assert.Fail("received unexpected message", "%+v", m)
+			return false
+		case <-ctx.Done():
+			return true
+		}
+	}
 }
 
 func (c *TestClient) RunUntilMessage(ctx context.Context) (*api.ServerMessage, bool) {

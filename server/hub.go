@@ -2551,6 +2551,8 @@ func (h *Hub) processMessageMsg(sess Session, message *api.ClientMessage) {
 	}
 
 	msg := message.Message
+	// Messages may only be sent to sessions in the same room as the sender.
+	restriction, inRoom := getRoomRestriction(session)
 	var recipient *ClientSession
 	var subject string
 	var clientData *api.MessageClientMessageData
@@ -2635,6 +2637,11 @@ func (h *Hub) processMessageMsg(sess Session, message *api.ClientMessage) {
 				return
 			}
 
+			if inRoom && !isMessageRecipientAllowed(sess, restriction) {
+				h.logger.Printf("Ignore message %+v from %s to session in different room", msg, session.PublicId())
+				return
+			}
+
 			subject = events.GetSubjectForSessionId(msg.Recipient.SessionId, sess.Backend())
 			recipientSessionId = msg.Recipient.SessionId
 			if sess, ok := sess.(*ClientSession); ok {
@@ -2698,6 +2705,11 @@ func (h *Hub) processMessageMsg(sess Session, message *api.ClientMessage) {
 	}
 	if subject == "" {
 		h.logger.Printf("Unknown recipient in message %+v from %s", msg, session.PublicId())
+		return
+	}
+
+	if !inRoom {
+		h.logger.Printf("Ignore message %+v from %s which is not in a room", msg, session.PublicId())
 		return
 	}
 
@@ -2777,6 +2789,7 @@ func (h *Hub) processMessageMsg(sess Session, message *api.ClientMessage) {
 					SessionId: session.PublicId(),
 					Data:      clientData,
 				},
+				RestrictToRoom: restriction,
 			}
 			if err := h.events.PublishSessionMessage(recipientSessionId, session.Backend(), async); err != nil {
 				h.logger.Printf("Error publishing message to remote session: %s", err)
@@ -2785,8 +2798,9 @@ func (h *Hub) processMessageMsg(sess Session, message *api.ClientMessage) {
 		}
 
 		async := &events.AsyncMessage{
-			Type:    "message",
-			Message: response,
+			Type:           "message",
+			Message:        response,
+			RestrictToRoom: restriction,
 		}
 		var err error
 		switch msg.Recipient.Type {
@@ -2822,18 +2836,18 @@ func isAllowedToControl(session Session) bool {
 	return false
 }
 
-// getControlRoomRestriction returns the room that receivers of control
+// getRoomRestriction returns the room that receivers of control or regular
 // messages from the given session must be in. Returns "nil, true" if the
-// session may send control messages to any session (e.g. internal clients)
-// and "nil, false" if the session may not send control messages at all.
-func getControlRoomRestriction(session Session) (*events.AsyncRoomRestriction, bool) {
+// session may send messages to any session (e.g. internal clients) and
+// "nil, false" if the session may not send messages to other sessions at all.
+func getRoomRestriction(session Session) (*events.AsyncRoomRestriction, bool) {
 	if session.ClientType() == api.HelloClientTypeInternal {
-		// Internal clients are allowed to send control messages to any session.
+		// Internal clients are allowed to send messages to any session.
 		return nil, true
 	}
 
-	// The permission to send control messages is only valid for the room the
-	// session is currently in.
+	// Sessions may only send messages to other sessions in the room they are
+	// currently in.
 	room := session.GetRoom()
 	if room == nil {
 		return nil, false
@@ -2860,6 +2874,22 @@ func isSessionInRestrictedRoom(session Session, restriction *events.AsyncRoomRes
 	return room.Backend().Id() == restriction.BackendId
 }
 
+// isMessageRecipientAllowed checks if a regular message with the given room
+// restriction may be delivered to the given session.
+func isMessageRecipientAllowed(session Session, restriction *events.AsyncRoomRestriction) bool {
+	if restriction == nil {
+		return true
+	}
+
+	if session.ClientType() == api.HelloClientTypeInternal {
+		// Internal clients (e.g. the SIP bridge) are not necessarily joined to
+		// the room of the sender.
+		return true
+	}
+
+	return isSessionInRestrictedRoom(session, restriction)
+}
+
 func (h *Hub) processControlMsg(session Session, message *api.ClientMessage) {
 	msg := message.Control
 	if !isAllowedToControl(session) {
@@ -2867,7 +2897,7 @@ func (h *Hub) processControlMsg(session Session, message *api.ClientMessage) {
 		return
 	}
 
-	restriction, ok := getControlRoomRestriction(session)
+	restriction, ok := getRoomRestriction(session)
 	if !ok {
 		h.logger.Printf("Ignore control message %+v from %s which is not in a room", msg, session.PublicId())
 		return

@@ -1442,6 +1442,12 @@ func (s *ClientSession) processAsyncMessageFromSubject(message *events.AsyncMess
 			defer s.closeAndWait(false)
 		}
 	case "sendoffer":
+		if !isMessageRecipientAllowed(s, message.RestrictToRoom) {
+			// Offers may only be sent to sessions in the same room.
+			s.logger.Printf("Ignore sendoffer from %s to session %s in different room", message.SendOffer.SessionId, s.PublicId())
+			return
+		}
+
 		// Process asynchronously to not block other messages received.
 		go func() {
 			ctx, cancel := context.WithTimeout(s.Context(), s.hub.getMcuTimeout())
@@ -1923,6 +1929,11 @@ func (s *ClientSession) filterAsyncMessage(msg *events.AsyncMessage) *api.Server
 		switch msg.Message.Type {
 		case "message":
 			if msg.Message.Message != nil {
+				if !isMessageRecipientAllowed(s, msg.RestrictToRoom) {
+					// Messages are only allowed to sessions in the same room.
+					return nil
+				}
+
 				if sender := msg.Message.Message.Sender; sender != nil {
 					if sender.SessionId == s.PublicId() {
 						// Don't send message back to sender (can happen if sent to user or room)

@@ -1845,6 +1845,9 @@ func TestClientHelloResumePublicId(t *testing.T) {
 	client2, hello2 := NewTestClientWithHello(ctx, t, server, hub, testDefaultUserId+"2")
 	require.NotEqual(hello1.Hello.SessionId, hello2.Hello.SessionId)
 
+	// Messages may only be sent to sessions in the same room.
+	JoinRoomAndWaitForUsers(ctx, t, "test-room", []*TestClient{client1, client2}, []*api.ServerMessage{hello1, hello2})
+
 	recipient2 := api.MessageClientMessageRecipient{
 		Type:      "session",
 		SessionId: hello2.Hello.SessionId,
@@ -2253,6 +2256,9 @@ func TestClientMessageToSessionId(t *testing.T) {
 			client2, hello2 := NewTestClientWithHello(ctx, t, server2, hub2, testDefaultUserId+"2")
 			require.NotEqual(hello1.Hello.SessionId, hello2.Hello.SessionId)
 
+			// Messages may only be sent to sessions in the same room.
+			JoinRoomAndWaitForUsers(ctx, t, "test-room", []*TestClient{client1, client2}, []*api.ServerMessage{hello1, hello2})
+
 			// Make sure the session subscription events are processed.
 			eventstest.WaitForAsyncEventsFlushed(ctx, t, hub1.events)
 			eventstest.WaitForAsyncEventsFlushed(ctx, t, hub2.events)
@@ -2349,7 +2355,7 @@ func TestClientControlToSessionId(t *testing.T) {
 	}
 }
 
-func TestClientControlToSessionIdDifferentRoom(t *testing.T) {
+func TestClientSendToSessionIdDifferentRoom(t *testing.T) {
 	t.Parallel()
 	for _, subtest := range clusteredTests {
 		t.Run(subtest, func(t *testing.T) {
@@ -2398,21 +2404,20 @@ func TestClientControlToSessionIdDifferentRoom(t *testing.T) {
 				SessionId: hello2.Hello.SessionId,
 			}
 
-			// The control message must not be delivered to the session in the other
-			// room, the regular message must still be delivered.
+			// Neither control nor regular messages may be delivered to the session
+			// in the other room.
 			require.NoError(client1.SendControl(recipient2, "control-from-1-to-2"))
-			data := "message-from-1-to-2"
-			require.NoError(client1.SendMessage(recipient2, data))
+			require.NoError(client1.SendMessage(recipient2, "message-from-1-to-2"))
 
-			var payload string
-			if checkReceiveClientMessage(ctx, t, client2, "session", hello1.Hello, &payload) {
-				assert.Equal(data, payload)
-			}
+			ctx2, cancel2 := context.WithTimeout(ctx, 100*time.Millisecond)
+			defer cancel2()
+
+			assert.True(client2.EnsureNoMessage(ctx2))
 		})
 	}
 }
 
-func TestClientControlNotInRoom(t *testing.T) {
+func TestClientSendNotInRoom(t *testing.T) {
 	t.Parallel()
 	for _, subtest := range clusteredTests {
 		t.Run(subtest, func(t *testing.T) {
@@ -2464,20 +2469,17 @@ func TestClientControlNotInRoom(t *testing.T) {
 				UserId: hello2.Hello.UserId,
 			}
 
+			// Neither control nor regular messages may be sent by sessions that are
+			// not in a room.
 			require.NoError(client1.SendControl(sessionRecipient, "control-to-session"))
 			require.NoError(client1.SendControl(userRecipient, "control-to-user"))
-			data := "message-to-user"
-			require.NoError(client1.SendMessage(userRecipient, data))
-
-			var payload string
-			if checkReceiveClientMessage(ctx, t, client2, "user", hello1.Hello, &payload) {
-				assert.Equal(data, payload)
-			}
+			require.NoError(client1.SendMessage(sessionRecipient, "message-to-session"))
+			require.NoError(client1.SendMessage(userRecipient, "message-to-user"))
 
 			ctx2, cancel2 := context.WithTimeout(ctx, 100*time.Millisecond)
 			defer cancel2()
 
-			client2.RunUntilErrorIs(ctx2, context.DeadlineExceeded)
+			assert.True(client2.EnsureNoMessage(ctx2))
 		})
 	}
 }
@@ -2555,6 +2557,9 @@ func TestClientMessageToUserId(t *testing.T) {
 	client2, hello2 := NewTestClientWithHello(ctx, t, server, hub, testDefaultUserId+"2")
 	require.NotEqual(hello1.Hello.SessionId, hello2.Hello.SessionId)
 	require.NotEqual(hello1.Hello.UserId, hello2.Hello.UserId)
+
+	// Messages may only be sent to sessions in the same room.
+	JoinRoomAndWaitForUsers(ctx, t, "test-room", []*TestClient{client1, client2}, []*api.ServerMessage{hello1, hello2})
 
 	recipient1 := api.MessageClientMessageRecipient{
 		Type:   "user",
@@ -2641,7 +2646,7 @@ func TestClientControlToUserId(t *testing.T) {
 	}
 }
 
-func TestClientControlToUserIdDifferentRoom(t *testing.T) {
+func TestClientSendToUserIdDifferentRoom(t *testing.T) {
 	t.Parallel()
 	for _, subtest := range clusteredTests {
 		t.Run(subtest, func(t *testing.T) {
@@ -2701,24 +2706,25 @@ func TestClientControlToUserIdDifferentRoom(t *testing.T) {
 			data := "message-from-1-to-2"
 			require.NoError(client1.SendMessage(recipient, data))
 
-			// The session in the other room only receives the regular message.
-			var payload string
-			if checkReceiveClientMessage(ctx, t, client2a, "user", hello1.Hello, &payload) {
-				assert.Equal(data, payload)
-			}
-
 			// The session in the same room receives both messages.
+			var payload string
 			if checkReceiveClientControl(ctx, t, client2b, "user", hello1.Hello, &payload) {
 				assert.Equal(control, payload)
 			}
 			if checkReceiveClientMessage(ctx, t, client2b, "user", hello1.Hello, &payload) {
 				assert.Equal(data, payload)
 			}
+
+			// The session in the other room receives neither of them.
+			ctx2, cancel2 := context.WithTimeout(ctx, 100*time.Millisecond)
+			defer cancel2()
+
+			assert.True(client2a.EnsureNoMessage(ctx2))
 		})
 	}
 }
 
-func TestClientControlToVirtualSessionDifferentRoom(t *testing.T) {
+func TestClientSendToVirtualSessionDifferentRoom(t *testing.T) {
 	t.Parallel()
 	for _, subtest := range clusteredTests {
 		t.Run(subtest, func(t *testing.T) {
@@ -2790,31 +2796,67 @@ func TestClientControlToVirtualSessionDifferentRoom(t *testing.T) {
 				SessionId: virtualSession.PublicId(),
 			}
 
-			// The control message to the virtual session in the other room must
-			// not be delivered, the regular message must still be delivered.
+			// Neither control nor regular messages may be delivered to the virtual
+			// session in the other room.
 			require.NoError(client1.SendControl(virtualRecipient, "control-to-virtual"))
-			data := "message-to-virtual"
-			require.NoError(client1.SendMessage(virtualRecipient, data))
+			require.NoError(client1.SendMessage(virtualRecipient, "message-to-virtual"))
 
-			// Skip events of the room the internal client joined.
-			for {
-				msg, ok := client2.RunUntilMessage(ctx)
-				if !ok {
-					return
-				}
+			ctx2, cancel2 := context.WithTimeout(ctx, 100*time.Millisecond)
+			defer cancel2()
 
-				if msg.Type == "event" {
-					continue
-				}
+			// Events of the room the internal client joined are ignored.
+			assert.True(client2.EnsureNoMessage(ctx2, "event"))
+		})
+	}
+}
 
-				if checkMessageType(t, msg, "message") &&
-					checkMessageSender(t, hub2, msg.Message.Sender, "session", hello1.Hello) {
-					var payload string
-					if assert.NoError(json.Unmarshal(msg.Message.Data, &payload)) {
-						assert.Equal(data, payload)
-					}
-				}
-				break
+func TestClientMessageToInternalSessionNotInRoom(t *testing.T) {
+	t.Parallel()
+	for _, subtest := range clusteredTests {
+		t.Run(subtest, func(t *testing.T) {
+			t.Parallel()
+			require := require.New(t)
+			assert := assert.New(t)
+			var hub1 *Hub
+			var hub2 *Hub
+			var server1 *httptest.Server
+			var server2 *httptest.Server
+			if isLocalTest(t) {
+				hub1, _, _, server1 = CreateHubForTest(t)
+
+				hub2 = hub1
+				server2 = server1
+			} else {
+				hub1, hub2, server1, server2 = CreateClusteredHubsForTest(t)
+			}
+
+			ctx, cancel := context.WithTimeout(context.Background(), testTimeout)
+			defer cancel()
+
+			client1, hello1 := NewTestClientWithHello(ctx, t, server1, hub1, testDefaultUserId)
+			MustSucceed2(t, client1.JoinRoom, ctx, "test-room")
+			client1.RunUntilJoined(ctx, hello1.Hello)
+
+			// Internal clients are not necessarily joined to the room of the sender.
+			client2 := NewTestClient(t, server2, hub2)
+			defer client2.CloseWithBye()
+
+			require.NoError(client2.SendHelloInternal())
+			hello2 := MustSucceed1(t, client2.RunUntilHello, ctx)
+
+			// Make sure the session subscription events are processed.
+			eventstest.WaitForAsyncEventsFlushed(ctx, t, hub1.events)
+			eventstest.WaitForAsyncEventsFlushed(ctx, t, hub2.events)
+
+			data := "message-to-internal"
+			require.NoError(client1.SendMessage(api.MessageClientMessageRecipient{
+				Type:      "session",
+				SessionId: hello2.Hello.SessionId,
+			}, data))
+
+			var payload string
+			if checkReceiveClientMessage(ctx, t, client2, "session", hello1.Hello, &payload) {
+				assert.Equal(data, payload)
 			}
 		})
 	}
@@ -2840,6 +2882,9 @@ func TestClientMessageToUserIdMultipleSessions(t *testing.T) {
 	require.NotEqual(hello1.Hello.UserId, hello2a.Hello.UserId)
 	require.NotEqual(hello1.Hello.UserId, hello2b.Hello.UserId)
 	require.Equal(hello2a.Hello.UserId, hello2b.Hello.UserId)
+
+	// Messages may only be sent to sessions in the same room.
+	JoinRoomAndWaitForUsers(ctx, t, "test-room", []*TestClient{client1, client2a, client2b}, []*api.ServerMessage{hello1, hello2a, hello2b})
 
 	recipient := api.MessageClientMessageRecipient{
 		Type:   "user",
@@ -3928,6 +3973,9 @@ func TestClientMessageToSessionIdSlowRecipient(t *testing.T) {
 	client2, hello2 := NewTestClientWithHello(ctx, t, server, hub, testDefaultUserId+"2")
 	client3, hello3 := NewTestClientWithHello(ctx, t, server, hub, testDefaultUserId+"3")
 
+	// Messages may only be sent to sessions in the same room.
+	JoinRoomAndWaitForUsers(ctx, t, "test-room", []*TestClient{client1, client2, client3}, []*api.ServerMessage{hello1, hello2, hello3})
+
 	session2, ok := hub.GetSessionByPublicId(hello2.Hello.SessionId).(*ClientSession)
 	require.True(ok)
 
@@ -4375,6 +4423,9 @@ func TestClientMessageToSessionIdWhileDisconnected(t *testing.T) {
 	client1, hello1 := NewTestClientWithHello(ctx, t, server, hub, testDefaultUserId+"1")
 	client2, hello2 := NewTestClientWithHello(ctx, t, server, hub, testDefaultUserId+"2")
 	require.NotEqual(hello1.Hello.SessionId, hello2.Hello.SessionId)
+
+	// Messages may only be sent to sessions in the same room.
+	JoinRoomAndWaitForUsers(ctx, t, "test-room", []*TestClient{client1, client2}, []*api.ServerMessage{hello1, hello2})
 
 	client2.Close()
 	assert.NoError(client2.WaitForClientRemoved(ctx))
@@ -5325,6 +5376,9 @@ func TestSendBetweenDifferentUrls(t *testing.T) {
 	require.NoError(client2.SendHelloParams(server.URL+"/two", api.HelloVersionV1, "client", nil, params2))
 	hello2 := MustSucceed1(t, client2.RunUntilHello, ctx)
 
+	// Messages may only be sent to sessions in the same room.
+	JoinRoomAndWaitForUsers(ctx, t, "test-room", []*TestClient{client1, client2}, []*api.ServerMessage{hello1, hello2})
+
 	recipient1 := api.MessageClientMessageRecipient{
 		Type:      "session",
 		SessionId: hello1.Hello.SessionId,
@@ -5557,6 +5611,79 @@ func TestClientSendOffer(t *testing.T) {
 
 			// ...but the other peer will get an offer.
 			client2.RunUntilOffer(ctx, mock.MockSdpOfferAudioAndVideo)
+		})
+	}
+}
+
+func TestClientSendOfferDifferentRoom(t *testing.T) {
+	t.Parallel()
+	for _, subtest := range clusteredTests {
+		t.Run(subtest, func(t *testing.T) {
+			t.Parallel()
+			require := require.New(t)
+			assert := assert.New(t)
+			var hub1 *Hub
+			var hub2 *Hub
+			var server1 *httptest.Server
+			var server2 *httptest.Server
+			if isLocalTest(t) {
+				hub1, _, _, server1 = CreateHubForTest(t)
+
+				hub2 = hub1
+				server2 = server1
+			} else {
+				hub1, hub2, server1, server2 = CreateClusteredHubsForTest(t)
+			}
+
+			ctx, cancel := context.WithTimeout(context.Background(), testTimeout)
+			defer cancel()
+
+			mcu := sfutest.NewSFU(t)
+			require.NoError(mcu.Start(ctx))
+			defer mcu.Stop()
+
+			hub1.SetMcu(mcu)
+			hub2.SetMcu(mcu)
+
+			client1, hello1 := NewTestClientWithHello(ctx, t, server1, hub1, testDefaultUserId+"1")
+			client2, hello2 := NewTestClientWithHello(ctx, t, server2, hub2, testDefaultUserId+"2")
+
+			MustSucceed2(t, client1.JoinRoom, ctx, "test-room-1")
+			client1.RunUntilJoined(ctx, hello1.Hello)
+			MustSucceed2(t, client2.JoinRoom, ctx, "test-room-2")
+			client2.RunUntilJoined(ctx, hello2.Hello)
+
+			require.NoError(client1.SendMessage(api.MessageClientMessageRecipient{
+				Type:      "session",
+				SessionId: hello1.Hello.SessionId,
+			}, api.MessageClientMessageData{
+				Type:     "offer",
+				Sid:      "12345",
+				RoomType: "video",
+				Payload: api.StringMap{
+					"sdp": mock.MockSdpOfferAudioAndVideo,
+				},
+			}))
+
+			require.True(client1.RunUntilAnswer(ctx, mock.MockSdpAnswerAudioAndVideo))
+
+			// Make sure the session subscription events are processed.
+			eventstest.WaitForAsyncEventsFlushed(ctx, t, hub1.events)
+			eventstest.WaitForAsyncEventsFlushed(ctx, t, hub2.events)
+
+			// A session can't make a session in a different room subscribe its stream.
+			require.NoError(client1.SendMessage(api.MessageClientMessageRecipient{
+				Type:      "session",
+				SessionId: hello2.Hello.SessionId,
+			}, api.MessageClientMessageData{
+				Type:     "sendoffer",
+				RoomType: "video",
+			}))
+
+			ctx2, cancel2 := context.WithTimeout(ctx, 200*time.Millisecond)
+			defer cancel2()
+
+			assert.True(client2.EnsureNoMessage(ctx2))
 		})
 	}
 }
