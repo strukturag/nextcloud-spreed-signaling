@@ -1278,6 +1278,49 @@ func TestNoFilterSDPCandidates(t *testing.T) {
 	}
 }
 
+func TestHasMessageDataType(t *testing.T) {
+	t.Parallel()
+
+	testcases := []struct {
+		data     string
+		expected bool
+	}{
+		{`{"type":"foo"}`, true},
+		{`{"type":"bar"}`, true},
+		{`{"type":"baz"}`, false},
+		{`{"type":"FOO"}`, false},
+		{`{"other":"foo"}`, false},
+		{`{"type":{"type":"foo"}}`, false},
+		{`{"nested":{"type":"foo"}}`, false},
+		{`{"type":1}`, false},
+		{`{"type":null}`, false},
+		{`{}`, false},
+		{`"foo"`, false},
+		{`["foo"]`, false},
+		{`[{"type":"foo"}]`, false},
+		{`null`, false},
+		{`1`, false},
+		// Different case of keys.
+		{`{"Type":"foo"}`, true},
+		{`{"TYPE":"foo"}`, true},
+		{`{"type":"baz","Type":"foo"}`, true},
+		{`{"Type":"foo","type":"baz"}`, true},
+		{`{"type":"foo","Type":"baz"}`, true},
+		// Escaped keys.
+		{`{"type":"foo"}`, true},
+		{`{"TYPE":"foo"}`, true},
+		// Duplicate keys.
+		{`{"type":"foo","type":"baz"}`, true},
+		{`{"type":"baz","type":"foo"}`, true},
+		{`{"other":1,"list":[1,2,{"type":"foo"}],"type":"foo"}`, true},
+		{`{"other":1,"list":[1,2,{"type":"foo"}],"type":"baz"}`, false},
+	}
+
+	for _, tc := range testcases {
+		assert.Equal(t, tc.expected, HasMessageDataType(json.RawMessage(tc.data), "foo", "bar"), "failed for %s", tc.data)
+	}
+}
+
 func TestUserData(t *testing.T) {
 	t.Parallel()
 	assert := assert.New(t)

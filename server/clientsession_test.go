@@ -728,6 +728,11 @@ func TestPermissionHideDisplayNames(t *testing.T) {
 				}
 				client2.SendMessage(recipient1, data1) // nolint
 				if permission {
+					// Receivers might use JSON decoders that behave differently
+					// with regards to case-sensitivity of keys or duplicate keys.
+					client2.SendMessage(recipient1, json.RawMessage(`{"type":"nickChanged","Type":"other","message":"from-1-to-2"}`)) // nolint
+					client2.SendMessage(recipient1, json.RawMessage(`{"type":"nickChanged","type":"other","message":"from-1-to-2"}`)) // nolint
+
 					ctx2, cancel2 := context.WithTimeout(context.Background(), 100*time.Millisecond)
 					defer cancel2()
 

@@ -2954,10 +2954,23 @@ func TestClientTranscriptOnlyFromInternal(t *testing.T) {
 					Type: "room",
 				},
 			}
+			// Receivers might use JSON decoders that behave differently with
+			// regards to case-sensitivity of keys or duplicate keys.
+			spoofed := []json.RawMessage{
+				json.RawMessage(`{"type":"transcript","Type":"other","message":"spoofed transcript"}`),
+				json.RawMessage(`{"TYPE":"other","type":"transcript","message":"spoofed transcript"}`),
+				json.RawMessage(`{"type":"other","Type":"transcript","message":"spoofed transcript"}`),
+				json.RawMessage(`{"type":"transcript","type":"other","message":"spoofed transcript"}`),
+				json.RawMessage(`{"type":"other","type":"transcript","message":"spoofed transcript"}`),
+				json.RawMessage(`{"type":"transcript","message":"spoofed transcript"}`),
+			}
 			for _, recipient := range recipients {
 				// Regular clients may not send transcripts, other messages sent
 				// afterwards through the same path are still delivered.
 				require.NoError(client1.SendMessage(recipient, transcript))
+				for _, data := range spoofed {
+					require.NoError(client1.SendMessage(recipient, data))
+				}
 				marker := "after-transcript-to-" + recipient.Type
 				require.NoError(client1.SendMessage(recipient, marker))
 

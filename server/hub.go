@@ -2559,15 +2559,7 @@ func isAllowedToSendMessageData(session Session, data json.RawMessage) bool {
 		return true
 	}
 
-	var payload struct {
-		Type string `json:"type"`
-	}
-	if err := json.Unmarshal(data, &payload); err != nil {
-		// Not an object (e.g. a plain string), so no type that is restricted.
-		return true
-	}
-
-	return !slices.Contains(internalOnlyMessageTypes, payload.Type)
+	return !api.HasMessageDataType(data, internalOnlyMessageTypes...)
 }
 
 func (h *Hub) processMessageMsg(sess Session, message *api.ClientMessage) {

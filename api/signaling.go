@@ -22,6 +22,7 @@
 package api
 
 import (
+	"bytes"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -1070,6 +1071,48 @@ type MessageServerMessageSender struct {
 
 type MessageServerMessageData struct {
 	Type string `json:"type"`
+}
+
+// HasMessageDataType checks if the given message data is an object with a
+// "type" field that has one of the given values.
+//
+// Message data is forwarded unmodified to the receivers which might use JSON
+// decoders that behave differently, so all fields matching "type" case-
+// insensitively are checked, including duplicate fields.
+func HasMessageDataType(data json.RawMessage, types ...string) bool {
+	decoder := json.NewDecoder(bytes.NewReader(data))
+	if token, err := decoder.Token(); err != nil || token != json.Delim('{') {
+		// Not an object (e.g. a plain string), so no type.
+		return false
+	}
+
+	for decoder.More() {
+		token, err := decoder.Token()
+		if err != nil {
+			return false
+		}
+
+		key, ok := token.(string)
+		if !ok {
+			return false
+		}
+
+		var value json.RawMessage
+		if err := decoder.Decode(&value); err != nil {
+			return false
+		}
+
+		if !strings.EqualFold(key, "type") {
+			continue
+		}
+
+		var s string
+		if err := json.Unmarshal(value, &s); err == nil && slices.Contains(types, s) {
+			return true
+		}
+	}
+
+	return false
 }
 
 type MessageServerMessage struct {
