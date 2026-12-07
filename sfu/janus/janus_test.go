@@ -955,6 +955,77 @@ func Test_JanusSubscriberRequestOffer(t *testing.T) {
 	<-pubDone
 }
 
+func Test_JanusSubscriberClosedDoesntBlock(t *testing.T) {
+	t.Parallel()
+	require := require.New(t)
+	assert := assert.New(t)
+
+	mcu, _ := newMcuJanusForTesting(t)
+
+	ctx, cancel := context.WithTimeout(context.Background(), testTimeout)
+	defer cancel()
+
+	pubId := api.PublicSessionId("publisher-id")
+	listener1 := &TestMcuListener{
+		id: pubId,
+	}
+
+	settings1 := sfu.NewPublisherSettings{}
+	initiator1 := &TestMcuInitiator{
+		country: "DE",
+	}
+
+	pub, err := mcu.NewPublisher(ctx, listener1, pubId, "sid", sfu.StreamTypeVideo, settings1, initiator1)
+	require.NoError(err)
+	defer pub.Close(context.Background())
+
+	listener2 := &TestMcuListener{
+		id: pubId,
+	}
+
+	initiator2 := &TestMcuInitiator{
+		country: "DE",
+	}
+	sub, err := mcu.NewSubscriber(ctx, listener2, pubId, sfu.StreamTypeVideo, initiator2)
+	require.NoError(err)
+
+	// The event loop of the subscriber is stopped, so requests are no longer
+	// processed.
+	sub.Close(context.Background())
+
+	data := &api.MessageClientMessageData{
+		Type: "requestoffer",
+	}
+	require.NoError(data.CheckValid())
+
+	const extra = 10
+	errs := make(chan error, maxDeferredRequests+extra)
+	sent := make(chan struct{})
+	go func() {
+		defer close(sent)
+		for range maxDeferredRequests + extra {
+			sub.SendMessage(ctx, &api.MessageClientMessage{}, data, func(err error, m api.StringMap) {
+				errs <- err
+			})
+		}
+	}()
+
+	select {
+	case <-sent:
+	case <-ctx.Done():
+		require.Fail("sending messages to closed subscriber blocked")
+	}
+
+	for range extra {
+		select {
+		case err := <-errs:
+			assert.ErrorIs(err, ErrTooManyPendingRequests)
+		case <-ctx.Done():
+			require.Fail("callback was not called for rejected message")
+		}
+	}
+}
+
 func newSimulcastHoldHandlers(assert *assert.Assertions, configured chan<- int) map[string]janustest.JanusHandler {
 	return map[string]janustest.JanusHandler{
 		"configure": func(room *janustest.JanusRoom, body, jsep api.StringMap) (any, *janus.ErrorMsg) {

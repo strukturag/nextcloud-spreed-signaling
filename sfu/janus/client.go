@@ -137,6 +137,19 @@ func (c *janusClient) closeClient(ctx context.Context) bool {
 	return false
 }
 
+// queueDeferred queues the given function to be run from the event loop of
+// the client. The caller is never blocked, so a client sending lots of requests
+// or a stalled / closed event loop can't block processing of other messages.
+// If too many requests are pending, the callback will be notified about the
+// error and the function will not be run.
+func (c *janusClient) queueDeferred(f func(), callback func(error, api.StringMap)) {
+	select {
+	case c.deferred <- f:
+	default:
+		go callback(ErrTooManyPendingRequests, nil)
+	}
+}
+
 func (c *janusClient) run(handle *janus.Handle, closeChan <-chan struct{}) {
 loop:
 	for {
