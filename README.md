@@ -112,8 +112,9 @@ docker build -f docker/proxy/Dockerfile -t nextcloud-spreed-signaling-proxy .
 There is a detailed description on how to install and run the NATS server
 available at https://docs.nats.io/running-a-nats-service/introduction
 
-You can use the `gnatsd.conf` file as base for the configuration of the NATS
-server.
+Make sure the NATS server is only accesible from the signaling servers inside
+your network and not directly from external clients. Listen on local interfaces
+or protect access using firewall rules.
 
 
 ## Setup of Janus
