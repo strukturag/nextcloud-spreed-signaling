@@ -2862,6 +2862,94 @@ func TestClientMessageToInternalSessionNotInRoom(t *testing.T) {
 	}
 }
 
+func TestClientTranscriptOnlyFromInternal(t *testing.T) {
+	t.Parallel()
+	for _, subtest := range clusteredTests {
+		t.Run(subtest, func(t *testing.T) {
+			t.Parallel()
+			require := require.New(t)
+			assert := assert.New(t)
+			var hub1 *Hub
+			var hub2 *Hub
+			var server1 *httptest.Server
+			var server2 *httptest.Server
+			if isLocalTest(t) {
+				hub1, _, _, server1 = CreateHubForTest(t)
+
+				hub2 = hub1
+				server2 = server1
+			} else {
+				hub1, hub2, server1, server2 = CreateClusteredHubsForTest(t)
+			}
+
+			ctx, cancel := context.WithTimeout(context.Background(), testTimeout)
+			defer cancel()
+
+			client1, hello1 := NewTestClientWithHello(ctx, t, server1, hub1, testDefaultUserId+"1")
+			client2, hello2 := NewTestClientWithHello(ctx, t, server2, hub2, testDefaultUserId+"2")
+			require.NotEqual(hello1.Hello.UserId, hello2.Hello.UserId)
+
+			roomId := "test-room"
+			MustSucceed2(t, client1.JoinRoom, ctx, roomId)
+			MustSucceed2(t, client2.JoinRoom, ctx, roomId)
+			WaitForUsersJoined(ctx, t, client1, hello1, client2, hello2)
+
+			// Make sure the session subscription events are processed.
+			eventstest.WaitForAsyncEventsFlushed(ctx, t, hub1.events)
+			eventstest.WaitForAsyncEventsFlushed(ctx, t, hub2.events)
+
+			transcript := api.StringMap{
+				"type":             "transcript",
+				"message":          "spoofed transcript",
+				"speakerSessionId": hello2.Hello.SessionId,
+			}
+
+			recipients := []api.MessageClientMessageRecipient{
+				{
+					Type:      "session",
+					SessionId: hello2.Hello.SessionId,
+				},
+				{
+					Type:   "user",
+					UserId: hello2.Hello.UserId,
+				},
+				{
+					Type: "room",
+				},
+			}
+			for _, recipient := range recipients {
+				// Regular clients may not send transcripts, other messages sent
+				// afterwards through the same path are still delivered.
+				require.NoError(client1.SendMessage(recipient, transcript))
+				marker := "after-transcript-to-" + recipient.Type
+				require.NoError(client1.SendMessage(recipient, marker))
+
+				var payload string
+				if checkReceiveClientMessage(ctx, t, client2, recipient.Type, hello1.Hello, &payload) {
+					assert.Equal(marker, payload)
+				}
+			}
+
+			// Internal clients (i.e. the transcription service) may send transcripts.
+			client3 := NewTestClient(t, server1, hub1)
+			defer client3.CloseWithBye()
+
+			require.NoError(client3.SendHelloInternal())
+			hello3 := MustSucceed1(t, client3.RunUntilHello, ctx)
+
+			eventstest.WaitForAsyncEventsFlushed(ctx, t, hub1.events)
+
+			require.NoError(client3.SendMessage(recipients[0], transcript))
+
+			var payload api.StringMap
+			if checkReceiveClientMessage(ctx, t, client2, "session", hello3.Hello, &payload) {
+				assert.Equal("transcript", payload["type"])
+				assert.EqualValues(hello2.Hello.SessionId, payload["speakerSessionId"])
+			}
+		})
+	}
+}
+
 func TestClientMessageToUserIdMultipleSessions(t *testing.T) {
 	t.Parallel()
 	require := require.New(t)

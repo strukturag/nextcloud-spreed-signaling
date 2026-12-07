@@ -2543,6 +2543,33 @@ func (h *Hub) processJoinRoom(session *ClientSession, message *api.ClientMessage
 	r.finishAddSession(join)
 }
 
+// internalOnlyMessageTypes are types of regular messages that may only be sent
+// by internal clients, as the receivers trust their payload.
+var internalOnlyMessageTypes = []string{
+	// Transcripts are sent by the transcription service and contain the
+	// session id of the speaker in the payload.
+	"transcript",
+}
+
+// isAllowedToSendMessageData checks if the given session may send a regular
+// message with the given data.
+func isAllowedToSendMessageData(session Session, data json.RawMessage) bool {
+	if session.ClientType() == api.HelloClientTypeInternal {
+		// Internal clients are allowed to send any message.
+		return true
+	}
+
+	var payload struct {
+		Type string `json:"type"`
+	}
+	if err := json.Unmarshal(data, &payload); err != nil {
+		// Not an object (e.g. a plain string), so no type that is restricted.
+		return true
+	}
+
+	return !slices.Contains(internalOnlyMessageTypes, payload.Type)
+}
+
 func (h *Hub) processMessageMsg(sess Session, message *api.ClientMessage) {
 	session, ok := sess.(*ClientSession)
 	if !ok {
@@ -2551,6 +2578,11 @@ func (h *Hub) processMessageMsg(sess Session, message *api.ClientMessage) {
 	}
 
 	msg := message.Message
+	if !isAllowedToSendMessageData(session, msg.Data) {
+		h.logger.Printf("Ignore message %+v from %s with restricted type", msg, session.PublicId())
+		return
+	}
+
 	// Messages may only be sent to sessions in the same room as the sender.
 	restriction, inRoom := getRoomRestriction(session)
 	var recipient *ClientSession
