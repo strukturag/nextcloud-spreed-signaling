@@ -49,6 +49,9 @@ import (
 const (
 	initialReconnectInterval = 1 * time.Second
 	maxReconnectInterval     = 16 * time.Second
+
+	// Maximum size of messages received from a remote proxy.
+	maxRemoteMessageSize = 1024 * 1024
 )
 
 var (
@@ -373,6 +376,7 @@ func (c *RemoteConnection) readPump(conn *websocket.Conn) {
 	}()
 	defer c.close()
 
+	conn.SetReadLimit(maxRemoteMessageSize)
 	conn.SetPongHandler(func(msg string) error {
 		conn.SetReadDeadline(time.Now().Add(c.timeouts.ReadWait())) // nolint
 		return nil
@@ -403,6 +407,11 @@ func (c *RemoteConnection) readPump(conn *websocket.Conn) {
 		var message proxy.ServerMessage
 		if err := json.Unmarshal(msg, &message); err != nil {
 			c.logger.Printf("could not decode message %s: %s", string(msg), err)
+			continue
+		}
+
+		if err := message.CheckValid(); err != nil {
+			c.logger.Printf("invalid message %s: %s", string(msg), err)
 			continue
 		}
 

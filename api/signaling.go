@@ -284,6 +284,54 @@ func (r *ServerMessage) IsParticipantsUpdate() bool {
 	return true
 }
 
+// CheckValid checks that a message received from a (potentially untrusted)
+// remote server contains the data required for its type.
+func (r *ServerMessage) CheckValid() error {
+	switch r.Type {
+	case "":
+		return errors.New("type missing")
+	case "error":
+		if r.Error == nil {
+			return errors.New("error missing")
+		}
+	case "welcome":
+		if r.Welcome == nil {
+			return errors.New("welcome missing")
+		}
+	case "hello":
+		if r.Hello == nil {
+			return errors.New("hello missing")
+		}
+	case "room":
+		if r.Room == nil {
+			return errors.New("room missing")
+		}
+	case "message":
+		if r.Message == nil {
+			return errors.New("message missing")
+		}
+	case "control":
+		if r.Control == nil {
+			return errors.New("control missing")
+		}
+	case "event":
+		if r.Event == nil {
+			return errors.New("event missing")
+		} else if err := r.Event.CheckValid(); err != nil {
+			return err
+		}
+	case "transient":
+		if r.TransientData == nil {
+			return errors.New("transient missing")
+		}
+	case "internal":
+		if r.Internal == nil {
+			return errors.New("internal missing")
+		}
+	}
+	return nil
+}
+
 func (r *ServerMessage) String() string {
 	data, err := json.Marshal(r)
 	if err != nil {
@@ -1350,6 +1398,55 @@ type EventServerMessage struct {
 
 	// Used for target "message"
 	Message *RoomEventMessage `json:"message,omitempty"`
+}
+
+// CheckValid checks that the event contains the data required for its target
+// and type.
+func (m *EventServerMessage) CheckValid() error {
+	switch m.Target {
+	case "participants":
+		switch m.Type {
+		case "update":
+			if m.Update == nil {
+				return errors.New("update missing")
+			}
+		case "flags":
+			if m.Flags == nil {
+				return errors.New("flags missing")
+			}
+		case "message":
+			if m.Message == nil {
+				return errors.New("message missing")
+			}
+		}
+	case "room":
+		switch m.Type {
+		case "message":
+			if m.Message == nil {
+				return errors.New("message missing")
+			}
+		case "switchto":
+			if m.SwitchTo == nil {
+				return errors.New("switchto missing")
+			}
+		}
+	case "roomlist":
+		switch m.Type {
+		case "invite":
+			if m.Invite == nil {
+				return errors.New("invite missing")
+			}
+		case "disinvite":
+			if m.Disinvite == nil {
+				return errors.New("disinvite missing")
+			}
+		case "update":
+			if m.Update == nil {
+				return errors.New("update missing")
+			}
+		}
+	}
+	return nil
 }
 
 func (m *EventServerMessage) String() string {

@@ -165,6 +165,44 @@ func newProxyServerForTest(t *testing.T) (*ProxyServer, *rsa.PrivateKey, *httpte
 	return proxy, key, server
 }
 
+func TestCommandTypeLabel(t *testing.T) {
+	t.Parallel()
+	assert := assert.New(t)
+
+	for _, commandType := range []string{
+		"create-publisher",
+		"create-subscriber",
+		"delete-publisher",
+		"delete-subscriber",
+		"publish-remote",
+		"unpublish-remote",
+		"get-publisher-streams",
+	} {
+		assert.Equal(commandType, getCommandTypeLabel(commandType))
+	}
+	assert.Equal("unknown", getCommandTypeLabel("foo"))
+	assert.Equal("unknown", getCommandTypeLabel("\xff"))
+}
+
+func TestPayloadTypeLabel(t *testing.T) {
+	t.Parallel()
+	assert := assert.New(t)
+
+	for _, payloadType := range []string{
+		"offer",
+		"answer",
+		"selectStream",
+		"candidate",
+		"endOfCandidates",
+		"requestoffer",
+		"sendoffer",
+	} {
+		assert.Equal(payloadType, getPayloadTypeLabel(payloadType))
+	}
+	assert.Equal("unknown", getPayloadTypeLabel("foo"))
+	assert.Equal("unknown", getPayloadTypeLabel("\xff"))
+}
+
 func TestTokenValid(t *testing.T) {
 	t.Parallel()
 	proxyServer, key, _ := newProxyServerForTest(t)

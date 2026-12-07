@@ -136,6 +136,40 @@ func (r *ServerMessage) String() string {
 	return string(data)
 }
 
+// CheckValid checks that a message received from a (potentially untrusted)
+// proxy server contains the data required for its type.
+func (r *ServerMessage) CheckValid() error {
+	switch r.Type {
+	case "":
+		return errors.New("type missing")
+	case "error":
+		if r.Error == nil {
+			return errors.New("error missing")
+		}
+	case "hello":
+		if r.Hello == nil {
+			return errors.New("hello missing")
+		}
+	case "bye":
+		if r.Bye == nil {
+			return errors.New("bye missing")
+		}
+	case "command":
+		if r.Command == nil {
+			return errors.New("command missing")
+		}
+	case "payload":
+		if r.Payload == nil {
+			return errors.New("payload missing")
+		}
+	case "event":
+		if r.Event == nil {
+			return errors.New("event missing")
+		}
+	}
+	return nil
+}
+
 func (r *ServerMessage) CloseAfterSend(session api.RoomAware) bool {
 	switch r.Type {
 	case "bye":
@@ -228,6 +262,8 @@ func (m *CommandClientMessage) CheckValid() error {
 	case "create-publisher":
 		if m.StreamType == "" {
 			return errors.New("stream type missing")
+		} else if !sfu.IsValidStreamType(string(m.StreamType)) {
+			return fmt.Errorf("invalid stream type: %s", m.StreamType)
 		}
 	case "create-subscriber":
 		if m.PublisherId == "" {
@@ -235,6 +271,8 @@ func (m *CommandClientMessage) CheckValid() error {
 		}
 		if m.StreamType == "" {
 			return errors.New("stream type missing")
+		} else if !sfu.IsValidStreamType(string(m.StreamType)) {
+			return fmt.Errorf("invalid stream type: %s", m.StreamType)
 		}
 		if m.RemoteUrl != "" {
 			if m.RemoteToken == "" {

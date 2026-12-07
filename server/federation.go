@@ -504,6 +504,11 @@ func (c *FederationClient) readPump(conn *websocket.Conn) {
 			continue
 		}
 
+		if err := msg.CheckValid(); err != nil {
+			c.logger.Printf("Invalid message %s from %s: %s", string(data), c.URL(), err)
+			continue
+		}
+
 		if c.hello.Load() == nil {
 			switch msg.Type {
 			case "welcome":

@@ -40,6 +40,30 @@ var (
 	}
 )
 
+// getMessageTypeLabel returns the label to use for the "type" of the given
+// client message type. Only known types are used directly to prevent clients
+// from creating arbitrary (or invalid) label values.
+func getMessageTypeLabel(messageType string) string {
+	switch messageType {
+	case "hello":
+		fallthrough
+	case "bye":
+		fallthrough
+	case "room":
+		fallthrough
+	case "message":
+		fallthrough
+	case "control":
+		fallthrough
+	case "internal":
+		fallthrough
+	case "transient":
+		return messageType
+	default:
+		return "unknown"
+	}
+}
+
 func RegisterStats() {
 	metrics.RegisterAll(signalingStats...)
 }

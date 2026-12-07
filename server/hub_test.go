@@ -1156,6 +1156,43 @@ func TestExpectClientHello(t *testing.T) {
 	client.RunUntilClosed(ctx)
 }
 
+func TestClientMessageInvalidUtf8Type(t *testing.T) {
+	t.Parallel()
+	require := require.New(t)
+	hub, _, _, server := CreateHubForTest(t)
+
+	client := NewTestClient(t, server, hub)
+	defer client.CloseWithBye()
+
+	// Messages with types that are not valid UTF-8 must not crash the server
+	// (e.g. when used as label in metrics).
+	func() {
+		client.mu.Lock()
+		defer client.mu.Unlock()
+		require.NoError(client.conn.WriteMessage(websocket.TextMessage, []byte("{\"type\":\"\xff\"}")))
+	}()
+
+	ctx, cancel := context.WithTimeout(context.Background(), testTimeout)
+	defer cancel()
+
+	client.RunUntilError(ctx, HelloExpected.Code) // nolint
+
+	// The connection is still usable.
+	require.NoError(client.SendHello(testDefaultUserId))
+	client.RunUntilHello(ctx) // nolint
+}
+
+func TestMessageTypeLabel(t *testing.T) {
+	t.Parallel()
+	assert := assert.New(t)
+
+	for _, messageType := range []string{"hello", "bye", "room", "message", "control", "internal", "transient"} {
+		assert.Equal(messageType, getMessageTypeLabel(messageType))
+	}
+	assert.Equal("unknown", getMessageTypeLabel("foo"))
+	assert.Equal("unknown", getMessageTypeLabel("\xff"))
+}
+
 func TestExpectClientHelloUnsupportedVersion(t *testing.T) {
 	t.Parallel()
 	require := require.New(t)

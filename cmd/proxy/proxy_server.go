@@ -1146,6 +1146,8 @@ func (p *proxyRemotePublisher) GetStreams(ctx context.Context) ([]sfu.PublisherS
 	})
 	if err != nil {
 		return nil, err
+	} else if response.Command == nil {
+		return nil, fmt.Errorf("unsupported response %+v from %s", response, p.remoteUrl)
 	}
 
 	return response.Command.Streams, nil
@@ -1201,7 +1203,7 @@ func (s *ProxyServer) removeRemotePublisher(publisher *proxyRemotePublisher) {
 func (s *ProxyServer) processCommand(ctx context.Context, client *ProxyClient, session *ProxySession, message *proxy.ClientMessage) {
 	cmd := message.Command
 
-	statsCommandMessagesTotal.WithLabelValues(cmd.Type).Inc()
+	statsCommandMessagesTotal.WithLabelValues(getCommandTypeLabel(cmd.Type)).Inc()
 
 	switch cmd.Type {
 	case "create-publisher":
@@ -1548,7 +1550,7 @@ func (s *ProxyServer) processPayload(ctx context.Context, client *ProxyClient, s
 		return
 	}
 
-	statsPayloadMessagesTotal.WithLabelValues(payload.Type).Inc()
+	statsPayloadMessagesTotal.WithLabelValues(getPayloadTypeLabel(payload.Type)).Inc()
 
 	var mcuData *api.MessageClientMessageData
 	switch payload.Type {

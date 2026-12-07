@@ -28,6 +28,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net/http"
 	"net/http/httptest"
 	"net/url"
 	"strings"
@@ -36,6 +37,7 @@ import (
 
 	"github.com/dlintw/goconf"
 	"github.com/golang-jwt/jwt/v5"
+	"github.com/gorilla/websocket"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
@@ -2550,4 +2552,149 @@ func TestIsFederationUrlAllowed(t *testing.T) {
 
 	assert.False(t, isFederationUrlAllowed("https://domain.invalid", nil, false))
 	assert.False(t, isFederationUrlAllowed("https://domain.invalid", nil, true))
+}
+
+// newMaliciousFederationServer starts a fake remote signaling server that runs
+// the given handler for incoming federation connections.
+func newMaliciousFederationServer(t *testing.T, handler func(conn *websocket.Conn)) *httptest.Server {
+	t.Helper()
+	upgrader := websocket.Upgrader{}
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		header := http.Header{}
+		header.Set("X-Spreed-Signaling-Features", api.ServerFeatureFederation)
+		conn, err := upgrader.Upgrade(w, r, header)
+		if !assert.NoError(t, err) {
+			return
+		}
+		defer conn.Close()
+
+		handler(conn)
+	}))
+	t.Cleanup(server.Close)
+	return server
+}
+
+func Test_FederationInvalidRemoteMessages(t *testing.T) {
+	t.Parallel()
+	assert := assert.New(t)
+	require := require.New(t)
+
+	ctx, cancel := context.WithTimeout(context.Background(), testTimeout)
+	defer cancel()
+
+	localRoomId := "local-room"
+	remoteRoomId := "remote-room"
+
+	writeRaw := func(conn *websocket.Conn, data string) bool {
+		return assert.NoError(conn.WriteMessage(websocket.TextMessage, []byte(data)), "error sending %s", data)
+	}
+	readMessage := func(conn *websocket.Conn, expectedType string) *api.ClientMessage {
+		var msg api.ClientMessage
+		if !assert.NoError(conn.ReadJSON(&msg)) || !assert.Equal(expectedType, msg.Type, "%+v", msg) {
+			return nil
+		}
+		return &msg
+	}
+
+	remote := newMaliciousFederationServer(t, func(conn *websocket.Conn) {
+		// Messages that are missing the data required for their type must be
+		// ignored and not crash the server.
+		if !writeRaw(conn, `{"type":"welcome"}`) ||
+			!writeRaw(conn, `{"type":"welcome","welcome":{"version":"1.0","features":["federation"]}}`) {
+			return
+		}
+
+		hello := readMessage(conn, "hello")
+		if hello == nil {
+			return
+		}
+		for _, data := range []string{
+			`{"type":"hello","id":%q}`,
+			`{"type":"error","id":%q}`,
+			`{"type":"hello","id":%q,"hello":{"version":"1.0","sessionid":"remote-session-id","resumeid":"remote-resume-id"}}`,
+		} {
+			if !writeRaw(conn, fmt.Sprintf(data, hello.Id)) {
+				return
+			}
+		}
+
+		join := readMessage(conn, "room")
+		if join == nil || !assert.Equal(remoteRoomId, join.Room.RoomId) {
+			return
+		}
+		for _, data := range []string{
+			`{"type":"room","id":%q}`,
+			`{"type":"room","id":%q,"room":{"roomid":"` + remoteRoomId + `"}}`,
+		} {
+			if !writeRaw(conn, fmt.Sprintf(data, join.Id)) {
+				return
+			}
+		}
+
+		for _, data := range []string{
+			`{"type":"error"}`,
+			`{"type":"room"}`,
+			`{"type":"message"}`,
+			`{"type":"control"}`,
+			`{"type":"transient"}`,
+			`{"type":"event"}`,
+			`{"type":"event","event":{"target":"participants","type":"update"}}`,
+			`{"type":"event","event":{"target":"participants","type":"flags"}}`,
+			`{"type":"event","event":{"target":"participants","type":"message"}}`,
+			`{"type":"event","event":{"target":"room","type":"message"}}`,
+			`{"type":"event","event":{"target":"room","type":"switchto"}}`,
+			`{"type":"event","event":{"target":"roomlist","type":"invite"}}`,
+			`{"type":"event","event":{"target":"roomlist","type":"disinvite"}}`,
+			`{"type":"event","event":{"target":"roomlist","type":"update"}}`,
+			// Valid message to check that the connection is still working.
+			`{"type":"message","message":{"sender":{"type":"session","sessionid":"other-session-id"},"data":"valid"}}`,
+		} {
+			if !writeRaw(conn, data) {
+				return
+			}
+		}
+
+		// Keep connection open until the client closes it.
+		for {
+			if _, _, err := conn.ReadMessage(); err != nil {
+				return
+			}
+		}
+	})
+
+	hub, _, _, server := CreateHubForTest(t)
+	client, _ := NewTestClientWithHello(ctx, t, server, hub, testDefaultUserId)
+
+	msg := &api.ClientMessage{
+		Id:   "join-room-fed",
+		Type: "room",
+		Room: &api.RoomClientMessage{
+			RoomId:    localRoomId,
+			SessionId: "room-session-id",
+			Federation: &api.RoomFederationMessage{
+				SignalingUrl: remote.URL,
+				NextcloudUrl: remote.URL,
+				RoomId:       remoteRoomId,
+				Token:        "the-token",
+			},
+		},
+	}
+	require.NoError(client.WriteJSON(msg))
+
+	message, ok := client.RunUntilMessage(ctx)
+	for ok && message.Type == "event" {
+		message, ok = client.RunUntilMessage(ctx)
+	}
+	require.True(ok)
+	require.True(checkMessageType(t, message, "room"), "%+v", message)
+	assert.Equal(msg.Id, message.Id)
+	assert.Equal(localRoomId, message.Room.RoomId)
+
+	message, ok = client.RunUntilMessage(ctx)
+	require.True(ok)
+	if checkMessageType(t, message, "message") {
+		assert.Equal(`"valid"`, string(message.Message.Data))
+	}
+
+	assertNoMoreMessages(t, client)
 }
