@@ -464,6 +464,10 @@ close:
 			c.logger.Printf("Could not send close message to %s: %v", c.RemoteAddr(), err)
 		}
 	}
+	// Close the connection, so the read pump terminates and the client gets
+	// unregistered. Otherwise a client that stops reading could keep the
+	// connection open while no further messages can be delivered.
+	c.conn.Close() // nolint
 	return false
 }
 
@@ -511,6 +515,9 @@ func (c *Client) sendPing() bool {
 		} else {
 			c.logger.Printf("Could not send ping to %s: %v", c.RemoteAddr(), err)
 		}
+		// Close the connection, so the read pump terminates and the client gets
+		// unregistered.
+		c.conn.Close() // nolint
 		return false
 	}
 

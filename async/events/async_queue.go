@@ -36,12 +36,20 @@ const (
 	// Maximum number of pending messages, further messages are dropped. This
 	// is only reached if the handler is stalled.
 	maxAsyncQueuePendingCount = 65536
+
+	// Maximum total size of pending messages, further messages are dropped.
+	// This is only reached if the handler is stalled.
+	maxAsyncQueuePendingSize = 16 * 1024 * 1024
 )
 
 type asyncQueueEntry struct {
 	msg *nats.Msg
 	// Executed instead of the handler (if set).
 	fn func()
+	// The entry counts against the limits of pending messages.
+	limited bool
+	// Size of the entry if it counts against the limits.
+	size int
 }
 
 // AsyncQueue buffers received messages and passes them to a handler in the
@@ -53,10 +61,18 @@ type AsyncQueue struct {
 
 	// Only modified before the queue is used.
 	maxPending int // +checklocksignore
+	// Only modified before the queue is used.
+	maxPendingSize int // +checklocksignore
+	// Only modified before the queue is used.
+	onOverflow func() // +checklocksignore
 
 	mu sync.Mutex
 	// +checklocks:mu
 	pending []asyncQueueEntry
+	// +checklocks:mu
+	pendingLimitedCount int
+	// +checklocks:mu
+	pendingLimitedSize int
 	// +checklocks:mu
 	nextWarnCount int
 	// +checklocks:mu
@@ -69,15 +85,26 @@ func NewAsyncQueue(logger log.Logger, name string) *AsyncQueue {
 		name:   name,
 		notify: make(chan struct{}, 1),
 
-		maxPending:    maxAsyncQueuePendingCount,
-		nextWarnCount: warnAsyncQueuePendingCount,
+		maxPending:     maxAsyncQueuePendingCount,
+		maxPendingSize: maxAsyncQueuePendingSize,
+		nextWarnCount:  warnAsyncQueuePendingCount,
 	}
 }
 
-// Push adds a message to the queue, it doesn't block.
+// SetOverflowHandler sets a function that is called whenever the queue
+// starts dropping entries because too many are pending. Must be called before
+// the queue is used.
+func (q *AsyncQueue) SetOverflowHandler(fn func()) {
+	q.onOverflow = fn
+}
+
+// Push adds a message to the queue, it doesn't block. The message is dropped
+// if too many messages are pending.
 func (q *AsyncQueue) Push(msg *nats.Msg) {
 	q.push(asyncQueueEntry{
-		msg: msg,
+		msg:     msg,
+		limited: true,
+		size:    len(msg.Data),
 	})
 }
 
@@ -94,26 +121,45 @@ func (q *AsyncQueue) Barrier() <-chan struct{} {
 
 // Execute runs a function from the goroutine processing the messages once all
 // messages that were added before have been processed. The function is not
-// executed if the queue is stopped before.
+// executed if the queue is stopped before. It is never dropped, even if too
+// many messages are pending.
 func (q *AsyncQueue) Execute(fn func()) {
 	q.push(asyncQueueEntry{
 		fn: fn,
 	})
 }
 
-func (q *AsyncQueue) push(entry asyncQueueEntry) {
+// ExecuteLimited runs a function like Execute, but counts it with the given
+// size against the limits of pending messages. Returns false if the function
+// was dropped because too many messages are pending.
+func (q *AsyncQueue) ExecuteLimited(fn func(), size int) bool {
+	return q.push(asyncQueueEntry{
+		fn:      fn,
+		limited: true,
+		size:    size,
+	})
+}
+
+func (q *AsyncQueue) push(entry asyncQueueEntry) bool {
 	q.mu.Lock()
-	// Functions are never dropped.
-	if entry.fn == nil && len(q.pending) >= q.maxPending {
+	if entry.limited && (q.pendingLimitedCount >= q.maxPending || q.pendingLimitedSize+entry.size > q.maxPendingSize) {
 		q.dropped++
-		if q.dropped&(q.dropped-1) == 0 {
+		dropped := q.dropped
+		if dropped&(dropped-1) == 0 {
 			// Only log for every power of two to not flood the log.
-			q.logger.Printf("Queue of %s is full with %d pending messages, dropped %d messages", q.name, len(q.pending), q.dropped)
+			q.logger.Printf("Queue of %s is full with %d pending messages (%d bytes), dropped %d messages", q.name, q.pendingLimitedCount, q.pendingLimitedSize, dropped)
 		}
 		q.mu.Unlock()
-		return
+		if dropped == 1 && q.onOverflow != nil {
+			q.onOverflow()
+		}
+		return false
 	}
 
+	if entry.limited {
+		q.pendingLimitedCount++
+		q.pendingLimitedSize += entry.size
+	}
 	q.pending = append(q.pending, entry)
 	if count := len(q.pending); count >= q.nextWarnCount {
 		q.logger.Printf("Queue of %s has %d pending messages", q.name, count)
@@ -125,6 +171,7 @@ func (q *AsyncQueue) push(entry asyncQueueEntry) {
 	case q.notify <- struct{}{}:
 	default:
 	}
+	return true
 }
 
 // Run passes queued messages to the handler until "done" is closed.
@@ -161,6 +208,8 @@ func (q *AsyncQueue) takePending() []asyncQueueEntry {
 
 	result := q.pending
 	q.pending = nil
+	q.pendingLimitedCount = 0
+	q.pendingLimitedSize = 0
 	q.nextWarnCount = warnAsyncQueuePendingCount
 	q.dropped = 0
 	return result
