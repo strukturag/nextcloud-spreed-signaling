@@ -1904,12 +1904,7 @@ func (s *ClientSession) filterMessage(message *api.ServerMessage, sendTime time.
 		}
 	case "message":
 		if message.Message != nil && len(message.Message.Data) > 0 && s.HasPermission(api.PERMISSION_HIDE_DISPLAYNAMES) {
-			var data api.MessageServerMessageData
-			if err := json.Unmarshal(message.Message.Data, &data); err != nil {
-				return message, nil
-			}
-
-			if data.Type == "nickChanged" {
+			if api.HasMessageDataType(message.Message.Data, "nickChanged") {
 				return nil, nil
 			}
 		}
