@@ -2698,3 +2698,59 @@ func Test_FederationInvalidRemoteMessages(t *testing.T) {
 
 	assertNoMoreMessages(t, client)
 }
+
+func Test_FederationMaxPendingMessages(t *testing.T) {
+	t.Parallel()
+	require := require.New(t)
+	assert := assert.New(t)
+	ctx, cancel := context.WithTimeout(context.Background(), testTimeout)
+	defer cancel()
+	s := newFederationTestSetup(ctx, t)
+
+	fed := s.joinFederated(t, "join-room-fed")
+	s.client2.RunUntilJoined(ctx, s.hello1.Hello, s.hello2.Hello)
+	remoteSession, ok := s.hub1.GetSessionByPublicId(fed.hello.Load().SessionId).(*ClientSession)
+	require.True(ok)
+	// The remote session doesn't receive a "bye" as the connection is
+	// interrupted.
+	defer remoteSession.Close()
+
+	// Messages are deferred while the connection is interrupted.
+	interruptFederationConnection(t, fed)
+	data := json.RawMessage(`"` + strings.Repeat("x", 60*1024) + `"`)
+	message := &api.ClientMessage{
+		Type: "message",
+		Message: &api.MessageClientMessage{
+			Recipient: api.MessageClientMessageRecipient{
+				Type: "room",
+			},
+			Data: data,
+		},
+	}
+	count := maxPendingMessagesSize / estimateClientMessageSize(message)
+	for range count {
+		require.NoError(fed.SendMessage(message))
+	}
+	fed.mu.Lock()
+	assert.Len(fed.pendingMessages, count)
+	fed.mu.Unlock()
+
+	// The federation is closed if too many messages would have to be deferred.
+	assert.NoError(fed.SendMessage(message))
+	fed.mu.Lock()
+	assert.Empty(fed.pendingMessages)
+	assert.Zero(fed.pendingMessagesSize)
+	fed.mu.Unlock()
+
+	msg, ok := s.client2.RunUntilMessage(ctx)
+	for ok && msg.Type == "event" {
+		// Skip "federation_interrupted" events.
+		msg, ok = s.client2.RunUntilMessage(ctx)
+	}
+	if ok && checkMessageType(t, msg, "error") {
+		assert.Equal(ErrFederationTooManyPendingMessages.Code, msg.Error.Code)
+		assert.Equal(ErrFederationTooManyPendingMessages.Message, msg.Error.Message)
+	}
+	assert.True(fed.closer.IsClosed())
+	assert.ErrorIs(fed.SendMessage(message), ErrNotConnected)
+}

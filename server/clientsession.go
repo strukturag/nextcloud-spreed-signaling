@@ -49,6 +49,14 @@ var (
 	// Warn if a session has 32 or more pending messages.
 	warnPendingMessagesCount = 32
 
+	// Maximum number of messages that are buffered for a session (e.g. while
+	// the client is disconnected). The session is closed if more messages
+	// would have to be buffered.
+	maxPendingMessagesCount = 4096
+	// Maximum total (estimated) size of messages that are buffered for a
+	// session. The session is closed if more data would have to be buffered.
+	maxPendingMessagesSize = 16 * 1024 * 1024
+
 	// The "/api/v1/signaling/" URL will be changed to use "v3" as the "signaling-v3"
 	// feature is returned by the capabilities endpoint.
 	PathToOcsSignalingBackend = "ocs/v2.php/apps/spreed/api/v1/signaling/backend"
@@ -127,6 +135,11 @@ type ClientSession struct {
 
 	// +checklocks:mu
 	pendingClientMessages []*api.ServerMessage
+	// Estimated total size of the pending client messages.
+	// +checklocks:mu
+	pendingClientMessagesSize int
+	// Set if the session is being closed because too many messages are pending.
+	overloaded atomic.Bool
 	// +checklocks:mu
 	hasPendingChat bool
 	// +checklocks:mu
@@ -141,6 +154,9 @@ type ClientSession struct {
 	holdMessages bool
 	// +checklocks:mu
 	heldMessages []heldMessage
+	// Estimated total size of the held messages.
+	// +checklocks:mu
+	heldMessagesSize int
 	// Subject of events of the room that is being joined.
 	// +checklocks:mu
 	heldRoomSubject string
@@ -189,6 +205,7 @@ func NewClientSession(hub *Hub, privateId api.PrivateSessionId, publicId api.Pub
 		asyncQueue: events.NewAsyncQueue(hub.logger, "session "+string(publicId)),
 	}
 	s.publishersCond.L = &s.mu
+	s.asyncQueue.SetOverflowHandler(s.closeOverloaded)
 	if s.clientType == api.HelloClientTypeInternal {
 		s.backendUrl = hello.Auth.InternalParams.Backend
 		s.parsedBackendUrl = hello.Auth.InternalParams.ParsedBackend
@@ -497,11 +514,26 @@ func (s *ClientSession) AsyncEventReceived(msg *nats.Msg) {
 
 // QueueMessage sends a message from the goroutine processing the events of
 // the session. It doesn't block, so a slow client only delays its own messages.
-// The message is never dropped.
+// If too many messages are queued, the message is dropped and the session gets
+// closed.
 func (s *ClientSession) QueueMessage(message *api.ServerMessage) {
-	s.asyncQueue.Execute(func() {
+	s.asyncQueue.ExecuteLimited(func() {
 		s.SendMessage(message)
-	})
+	}, estimateServerMessageSize(message))
+}
+
+// closeOverloaded closes the session because too many messages are pending for
+// it, e.g. because the client is not reading fast enough or is disconnected.
+// Messages can't be dropped as this would break the state of the client, so it
+// has to reconnect with a new session.
+func (s *ClientSession) closeOverloaded() {
+	if !s.overloaded.CompareAndSwap(false, true) {
+		return
+	}
+
+	s.logger.Printf("Closing session %s because too many messages are pending", s.PublicId())
+	// May be called while locks are held, so close asynchronously.
+	go s.hub.disconnectSessionWithReason(s, "too_many_pending_messages")
 }
 
 func (s *ClientSession) run() {
@@ -933,6 +965,20 @@ type heldMessage struct {
 // +checklocks:s.mu
 func (s *ClientSession) sendMessageFromSubjectUnlocked(message *api.ServerMessage, subject string) {
 	if s.holdMessages {
+		if s.overloaded.Load() {
+			return
+		}
+
+		size := estimateServerMessageSize(message)
+		if len(s.heldMessages) >= maxPendingMessagesCount || s.heldMessagesSize+size > maxPendingMessagesSize {
+			s.logger.Printf("Session %s has too many held messages (%d with %d bytes)", s.PublicId(), len(s.heldMessages), s.heldMessagesSize)
+			s.heldMessages = nil
+			s.heldMessagesSize = 0
+			s.closeOverloaded()
+			return
+		}
+
+		s.heldMessagesSize += size
 		s.heldMessages = append(s.heldMessages, heldMessage{
 			message: message,
 			subject: subject,
@@ -969,6 +1015,7 @@ func (s *ClientSession) ReleaseMessages(joined bool, first ...*api.ServerMessage
 	s.holdMessages = false
 	held := s.heldMessages
 	s.heldMessages = nil
+	s.heldMessagesSize = 0
 	roomSubject := s.heldRoomSubject
 	s.heldRoomSubject = ""
 	for _, message := range first {
@@ -1519,19 +1566,65 @@ func (s *ClientSession) processAsyncMessageFromSubject(message *events.AsyncMess
 	s.sendMessage(serverMessage, message.SendTime, subject)
 }
 
+// Estimated size of a message besides its payload.
+const messageSizeOverhead = 256
+
+// estimateServerMessageSize returns the estimated size of the given message.
+// Only the payloads that can be controlled by clients are counted exactly.
+func estimateServerMessageSize(message *api.ServerMessage) int {
+	size := messageSizeOverhead
+	if message.Message != nil {
+		size += len(message.Message.Data)
+	}
+	if message.Control != nil {
+		size += len(message.Control.Data)
+	}
+	return size
+}
+
+// estimateClientMessageSize returns the estimated size of the given message.
+// Only the payloads that can be controlled by clients are counted exactly.
+func estimateClientMessageSize(message *api.ClientMessage) int {
+	size := messageSizeOverhead
+	if message.Message != nil {
+		size += len(message.Message.Data)
+	}
+	if message.Control != nil {
+		size += len(message.Control.Data)
+	}
+	return size
+}
+
 // +checklocks:s.mu
 func (s *ClientSession) storePendingMessage(message *api.ServerMessage) {
-	if message.IsChatRefresh() {
-		if s.hasPendingChat {
-			// Only send a single "chat-refresh" message on resume.
-			return
-		}
+	if s.overloaded.Load() {
+		// The session is being closed, no need to store messages for resuming.
+		return
+	}
 
+	if message.IsChatRefresh() && s.hasPendingChat {
+		// Only send a single "chat-refresh" message on resume.
+		return
+	}
+
+	size := estimateServerMessageSize(message)
+	if len(s.pendingClientMessages) >= maxPendingMessagesCount || s.pendingClientMessagesSize+size > maxPendingMessagesSize {
+		s.logger.Printf("Session %s has too many pending messages (%d with %d bytes)", s.PublicId(), len(s.pendingClientMessages), s.pendingClientMessagesSize)
+		s.pendingClientMessages = nil
+		s.pendingClientMessagesSize = 0
+		s.hasPendingChat = false
+		s.hasPendingParticipantsUpdate = false
+		s.closeOverloaded()
+		return
+	}
+
+	if message.IsChatRefresh() {
 		s.hasPendingChat = true
 	}
 	if !s.hasPendingParticipantsUpdate && message.IsParticipantsUpdate() {
 		s.hasPendingParticipantsUpdate = true
 	}
+	s.pendingClientMessagesSize += size
 	s.pendingClientMessages = append(s.pendingClientMessages, message)
 	if len(s.pendingClientMessages) >= warnPendingMessagesCount {
 		s.logger.Printf("Session %s has %d pending messages", s.PublicId(), len(s.pendingClientMessages))
@@ -1993,6 +2086,7 @@ func (s *ClientSession) NotifySessionResumed(client ClientWithSession) {
 	messages := s.pendingClientMessages
 	hasPendingParticipantsUpdate := s.hasPendingParticipantsUpdate
 	s.pendingClientMessages = nil
+	s.pendingClientMessagesSize = 0
 	s.hasPendingChat = false
 	s.hasPendingParticipantsUpdate = false
 	s.mu.Unlock()

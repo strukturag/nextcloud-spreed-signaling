@@ -423,3 +423,62 @@ func TestClientTimeouts(t *testing.T) {
 	}
 	assert.GreaterOrEqual(pings.Load(), uint32(5))
 }
+
+func TestClientWriteFailureCloses(t *testing.T) {
+	t.Parallel()
+
+	require := require.New(t)
+	assert := assert.New(t)
+
+	serverHandler := newTestHandler(t)
+	serverHandler.timeouts = Timeouts{
+		// Clients must not be closed because of missing pongs.
+		PingInterval: time.Minute,
+		ReadTimeout:  time.Minute,
+		WriteTimeout: 100 * time.Millisecond,
+	}
+
+	server := httptest.NewServer(serverHandler)
+	t.Cleanup(func() {
+		server.Close()
+	})
+
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+
+	// The client never reads from the connection.
+	client := newLocalClient(t, strings.ReplaceAll(server.URL, "http://", "ws://"))
+	t.Cleanup(func() {
+		assert.NoError(client.Close())
+	})
+
+	var sc *serverClient
+	for sc == nil {
+		require.NoError(ctx.Err())
+		if clients := serverHandler.getClients(); len(clients) > 0 {
+			sc = clients[0]
+		} else {
+			time.Sleep(time.Millisecond)
+		}
+	}
+
+	message := &api.ServerMessage{
+		Type: "message",
+		Message: &api.MessageServerMessage{
+			Data: json.RawMessage(`"` + strings.Repeat("x", 60*1024) + `"`),
+		},
+	}
+	// Writes fail once the buffers of the connection are full.
+	for sc.SendMessage(message) {
+		require.NoError(ctx.Err())
+	}
+
+	// The connection is closed after a failed write, even if the client doesn't
+	// close it.
+	select {
+	case <-sc.Context().Done():
+	case <-ctx.Done():
+		require.NoError(ctx.Err())
+	}
+	assert.False(sc.SendMessage(message))
+}

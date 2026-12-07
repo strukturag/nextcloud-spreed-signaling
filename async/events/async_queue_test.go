@@ -24,6 +24,8 @@ package events
 import (
 	"context"
 	"strconv"
+	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -201,4 +203,111 @@ func TestAsyncQueue_MaxPending(t *testing.T) {
 	case <-ctx.Done():
 		require.NoError(ctx.Err())
 	}
+}
+
+func TestAsyncQueue_MaxPendingSize(t *testing.T) {
+	t.Parallel()
+	require := require.New(t)
+	assert := assert.New(t)
+	logger := logtest.NewLoggerForTest(t)
+
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+
+	queue := NewAsyncQueue(logger, "test")
+	queue.maxPendingSize = 100
+
+	var overflows atomic.Int32
+	queue.SetOverflowHandler(func() {
+		overflows.Add(1)
+	})
+
+	data := strings.Repeat("x", 30)
+	// Messages and limited functions are dropped if too much data is pending,
+	// other functions are not.
+	for i := range 3 {
+		queue.Push(&nats.Msg{Data: []byte(data + strconv.Itoa(i))})
+	}
+	assert.False(queue.ExecuteLimited(func() {
+		assert.Fail("should have been dropped")
+	}, 20))
+	queue.Push(&nats.Msg{Data: []byte(data + "dropped")})
+	assert.EqualValues(1, overflows.Load())
+
+	assert.True(queue.ExecuteLimited(func() {}, 5))
+	barrier := queue.Barrier()
+
+	done := make(chan struct{})
+	defer close(done)
+	received := make(chan string, 15)
+	go queue.Run(done, func(msg *nats.Msg) {
+		received <- string(msg.Data)
+	})
+
+	select {
+	case <-barrier:
+	case <-ctx.Done():
+		require.NoError(ctx.Err())
+	}
+	if assert.Len(received, 3) {
+		for i := range 3 {
+			assert.Equal(data+strconv.Itoa(i), <-received)
+		}
+	}
+
+	// Messages are accepted again once the pending messages were processed.
+	queue.Push(&nats.Msg{Data: []byte("next")})
+	select {
+	case data := <-received:
+		assert.Equal("next", data)
+	case <-ctx.Done():
+		require.NoError(ctx.Err())
+	}
+	assert.EqualValues(1, overflows.Load())
+}
+
+func TestAsyncQueue_MaxPendingLimitedFunctions(t *testing.T) {
+	t.Parallel()
+	require := require.New(t)
+	assert := assert.New(t)
+	logger := logtest.NewLoggerForTest(t)
+
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+
+	queue := NewAsyncQueue(logger, "test")
+	queue.maxPending = 10
+
+	var overflows atomic.Int32
+	queue.SetOverflowHandler(func() {
+		overflows.Add(1)
+	})
+
+	var executed atomic.Int32
+	for i := range 15 {
+		added := queue.ExecuteLimited(func() {
+			executed.Add(1)
+		}, 1)
+		assert.Equal(i < 10, added, "failed for %d", i)
+	}
+	assert.EqualValues(1, overflows.Load())
+
+	// Regular functions are never dropped.
+	queue.Execute(func() {
+		executed.Add(1)
+	})
+	barrier := queue.Barrier()
+
+	done := make(chan struct{})
+	defer close(done)
+	go queue.Run(done, func(msg *nats.Msg) {
+		assert.Fail("should not receive messages", "received %+v", msg)
+	})
+
+	select {
+	case <-barrier:
+	case <-ctx.Done():
+		require.NoError(ctx.Err())
+	}
+	assert.EqualValues(11, executed.Load())
 }

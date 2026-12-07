@@ -27,6 +27,7 @@ import (
 	"errors"
 	"fmt"
 	"net/url"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -1039,4 +1040,171 @@ func TestClientSession_GetOrCreatePublisherConcurrent(t *testing.T) {
 			assert.Same(received[0], session.GetPublisher(sfu.StreamTypeVideo))
 		})
 	}
+}
+
+// newLargeTestMessage returns a message with a payload of the given size.
+func newLargeTestMessage(size int) *api.ServerMessage {
+	data := json.RawMessage(`"` + strings.Repeat("x", size) + `"`)
+	return &api.ServerMessage{
+		Type: "message",
+		Message: &api.MessageServerMessage{
+			Sender: &api.MessageServerMessageSender{
+				Type:      "session",
+				SessionId: "the-sender",
+			},
+			Data: data,
+		},
+	}
+}
+
+func waitForSessionRemoved(ctx context.Context, t *testing.T, hub *Hub, sessionId api.PublicSessionId) {
+	t.Helper()
+	for hub.GetSessionByPublicId(sessionId) != nil {
+		require.NoError(t, ctx.Err())
+		time.Sleep(time.Millisecond)
+	}
+}
+
+func TestClientSession_MaxPendingMessages(t *testing.T) {
+	t.Parallel()
+	require := require.New(t)
+	assert := assert.New(t)
+	hub, _, _, server := CreateHubForTest(t)
+
+	ctx, cancel := context.WithTimeout(context.Background(), testTimeout)
+	defer cancel()
+
+	client, hello := NewTestClientWithHello(ctx, t, server, hub, testDefaultUserId)
+	session, ok := hub.GetSessionByPublicId(hello.Hello.SessionId).(*ClientSession)
+	require.True(ok)
+
+	client.Close()
+	require.NoError(client.WaitForClientRemoved(ctx))
+
+	// Messages are stored while the client is disconnected.
+	message := newLargeTestMessage(60 * 1024)
+	count := maxPendingMessagesSize / estimateServerMessageSize(message)
+	for range count {
+		session.SendMessage(message)
+	}
+	assert.False(session.overloaded.Load())
+	session.mu.Lock()
+	assert.Len(session.pendingClientMessages, count)
+	session.mu.Unlock()
+
+	// The session is closed if too many messages would have to be stored.
+	session.SendMessage(message)
+	assert.True(session.overloaded.Load())
+	session.mu.Lock()
+	assert.Empty(session.pendingClientMessages)
+	assert.Zero(session.pendingClientMessagesSize)
+	session.mu.Unlock()
+
+	waitForSessionRemoved(ctx, t, hub, hello.Hello.SessionId)
+
+	client = NewTestClient(t, server, hub)
+	defer client.CloseWithBye()
+
+	require.NoError(client.SendHelloResume(hello.Hello.ResumeId))
+	client.RunUntilError(ctx, "no_such_session") //nolint
+}
+
+func TestClientSession_MaxHeldMessages(t *testing.T) {
+	t.Parallel()
+	require := require.New(t)
+	assert := assert.New(t)
+	hub, _, _, server := CreateHubForTest(t)
+
+	ctx, cancel := context.WithTimeout(context.Background(), testTimeout)
+	defer cancel()
+
+	client, hello := NewTestClientWithHello(ctx, t, server, hub, testDefaultUserId)
+	session, ok := hub.GetSessionByPublicId(hello.Hello.SessionId).(*ClientSession)
+	require.True(ok)
+
+	session.HoldMessages("test-room")
+	message := newLargeTestMessage(60 * 1024)
+	count := maxPendingMessagesSize / estimateServerMessageSize(message)
+	for range count {
+		session.SendMessage(message)
+	}
+	assert.False(session.overloaded.Load())
+
+	// The session is closed if too many messages would have to be held back.
+	session.SendMessage(message)
+	assert.True(session.overloaded.Load())
+	session.mu.Lock()
+	assert.Empty(session.heldMessages)
+	assert.Zero(session.heldMessagesSize)
+	session.mu.Unlock()
+
+	if msg, ok := client.RunUntilMessage(ctx); ok {
+		if checkMessageType(t, msg, "bye") {
+			assert.Equal("too_many_pending_messages", msg.Bye.Reason)
+		}
+	}
+	waitForSessionRemoved(ctx, t, hub, hello.Hello.SessionId)
+}
+
+func TestClientSession_MaxQueuedMessages(t *testing.T) {
+	t.Parallel()
+	require := require.New(t)
+	assert := assert.New(t)
+	hub, _, _, server := CreateHubForTest(t)
+
+	ctx, cancel := context.WithTimeout(context.Background(), testTimeout)
+	defer cancel()
+
+	client, hello := NewTestClientWithHello(ctx, t, server, hub, testDefaultUserId)
+	session, ok := hub.GetSessionByPublicId(hello.Hello.SessionId).(*ClientSession)
+	require.True(ok)
+
+	// Simulate a slow connection of the client.
+	slow := &blockingTestClient{
+		ctx:     ctx,
+		blocked: make(chan struct{}, 1),
+		release: make(chan struct{}),
+	}
+	session.mu.Lock()
+	slow.ClientWithSession = session.client
+	session.client = slow
+	session.mu.Unlock()
+
+	message := newLargeTestMessage(60 * 1024)
+	session.QueueMessage(message)
+	select {
+	case <-slow.blocked:
+	case <-ctx.Done():
+		require.NoError(ctx.Err())
+	}
+
+	// Further messages are queued while the client is blocked until the session
+	// is closed because too many messages would have to be queued.
+	queued := 0
+	for !session.overloaded.Load() {
+		require.Less(queued, maxPendingMessagesCount, "session not closed")
+		session.QueueMessage(message)
+		queued++
+	}
+	assert.Greater(queued, 1)
+
+	close(slow.release)
+	var bye *api.ServerMessage
+	received := 0
+	for bye == nil {
+		msg, ok := client.RunUntilMessage(ctx)
+		require.True(ok)
+		if msg.Type == "bye" {
+			bye = msg
+		} else if checkMessageType(t, msg, "message") {
+			received++
+		}
+	}
+	if assert.NotNil(bye.Bye) {
+		assert.Equal("too_many_pending_messages", bye.Bye.Reason)
+	}
+	// Remaining queued messages are not sent once the session is closed, the
+	// message that exceeded the limit was dropped.
+	assert.LessOrEqual(received, queued)
+	waitForSessionRemoved(ctx, t, hub, hello.Hello.SessionId)
 }

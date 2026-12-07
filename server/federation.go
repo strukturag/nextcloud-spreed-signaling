@@ -55,6 +55,8 @@ var (
 	ErrNotConnected           = errors.New("not connected")
 	ErrFederationNotSupported = api.NewError("federation_unsupported", "The target server does not support federation.")
 
+	ErrFederationTooManyPendingMessages = api.NewError("federation_error", "Too many pending messages for the federated server.") // +checklocksignore: Global readonly variable.
+
 	federationWriteBufferPool = &sync.Pool{}
 )
 
@@ -113,6 +115,9 @@ type FederationClient struct {
 	resumeId api.PrivateSessionId
 	// +checklocks:mu
 	pendingMessages []*api.ClientMessage
+	// Estimated total size of the pending messages.
+	// +checklocks:mu
+	pendingMessagesSize int
 
 	helloMu sync.Mutex
 	// +checklocks:helloMu
@@ -658,6 +663,7 @@ func (c *FederationClient) processHello(msg *api.ServerMessage) {
 			c.mu.Lock()
 			c.resumeId = ""
 			c.pendingMessages = nil
+			c.pendingMessagesSize = 0
 			c.mu.Unlock()
 			if err := c.sendHelloLocked(c.helloAuth); err != nil {
 				c.closeWithError(err)
@@ -724,6 +730,7 @@ func (c *FederationClient) processHello(msg *api.ServerMessage) {
 		if count := len(c.pendingMessages); count > 0 {
 			messages := c.pendingMessages
 			c.pendingMessages = nil
+			c.pendingMessagesSize = 0
 
 			c.logger.Printf("Sending %d pending messages to %s for %s", count, c.URL(), c.session.PublicId())
 
@@ -1156,6 +1163,19 @@ func (c *FederationClient) deferMessage(message *api.ClientMessage) {
 		return
 	}
 
+	size := estimateClientMessageSize(message)
+	if len(c.pendingMessages) >= maxPendingMessagesCount || c.pendingMessagesSize+size > maxPendingMessagesSize {
+		c.logger.Printf("Session %s has too many pending federated messages (%d with %d bytes) for %s", c.session.PublicId(), len(c.pendingMessages), c.pendingMessagesSize, c.URL())
+		// Messages can't be dropped as this would break the state of the
+		// remote session, so the federation connection is closed.
+		c.pendingMessages = nil
+		c.pendingMessagesSize = 0
+		// Called while locks are held, so close asynchronously.
+		go c.closeWithError(ErrFederationTooManyPendingMessages)
+		return
+	}
+
+	c.pendingMessagesSize += size
 	c.pendingMessages = append(c.pendingMessages, message)
 	if len(c.pendingMessages) >= warnPendingMessagesCount {
 		c.logger.Printf("Session %s has %d pending federated messages", c.session.PublicId(), len(c.pendingMessages))
