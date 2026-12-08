@@ -58,8 +58,9 @@ var (
 	// InvalidHelloVersion is returned if the version in the "hello" message is not supported.
 	InvalidHelloVersion = NewError("invalid_hello_version", "The hello version is not supported.")
 
-	ErrNoSdp      = NewError("no_sdp", "Payload does not contain a SDP.") // +checklocksignore: Global readonly variable.
-	ErrInvalidSdp = NewError("invalid_sdp", "Payload does not contain a valid SDP.")
+	ErrNoSdp          = NewError("no_sdp", "Payload does not contain a SDP.") // +checklocksignore: Global readonly variable.
+	ErrInvalidSdp     = NewError("invalid_sdp", "Payload does not contain a valid SDP.")
+	ErrInvalidSdpType = NewError("invalid_sdp_type", "Payload type does not match message type.")
 
 	ErrNoCandidate      = NewError("no_candidate", "Payload does not contain a candidate.")
 	ErrInvalidCandidate = NewError("invalid_candidate", "Payload does not contain a valid candidate.")
@@ -950,6 +951,16 @@ func (m *MessageClientMessageData) CheckValid() error {
 	case "":
 		return errors.New("type missing")
 	case "offer", "answer":
+		// The payload is forwarded as JSEP to the SFU, so its type must match
+		// the type of the message.
+		if payloadType, found := m.Payload["type"]; !found {
+			if m.Payload != nil {
+				m.Payload["type"] = m.Type
+			}
+		} else if payloadType != m.Type {
+			return ErrInvalidSdpType
+		}
+
 		sdpText, ok := GetStringMapEntry[string](m.Payload, "sdp")
 		if !ok {
 			return ErrInvalidSdp

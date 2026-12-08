@@ -676,8 +676,32 @@ func TestMessageClientMessageData(t *testing.T) {
 			},
 		},
 		&MessageClientMessageData{
+			Type:     "offer",
+			RoomType: "video",
+			Payload: StringMap{
+				"type": "answer",
+				"sdp":  mock.MockSdpOfferAudioAndVideo,
+			},
+		},
+		&MessageClientMessageData{
+			Type:     "offer",
+			RoomType: "video",
+			Payload: StringMap{
+				"type": 1234,
+				"sdp":  mock.MockSdpOfferAudioAndVideo,
+			},
+		},
+		&MessageClientMessageData{
 			Type:     "answer",
 			RoomType: "video",
+		},
+		&MessageClientMessageData{
+			Type:     "answer",
+			RoomType: "video",
+			Payload: StringMap{
+				"type": "offer",
+				"sdp":  mock.MockSdpAnswerAudioAndVideo,
+			},
 		},
 		&MessageClientMessageData{
 			Type:     "answer",
@@ -725,6 +749,45 @@ func TestMessageClientMessageData(t *testing.T) {
 	}
 
 	testMessages(t, "", valid_messages, invalid_messages)
+}
+
+func TestMessageClientMessageDataPayloadType(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		Type string
+		Sdp  string
+	}{
+		{"offer", mock.MockSdpOfferAudioAndVideo},
+		{"answer", mock.MockSdpAnswerAudioAndVideo},
+	} {
+		t.Run(tc.Type, func(t *testing.T) {
+			t.Parallel()
+			assert := assert.New(t)
+
+			// Missing payload type is set from the message type.
+			msg := &MessageClientMessageData{
+				Type:     tc.Type,
+				RoomType: "video",
+				Payload: StringMap{
+					"sdp": tc.Sdp,
+				},
+			}
+			if assert.NoError(msg.CheckValid()) {
+				assert.Equal(tc.Type, msg.Payload["type"])
+			}
+
+			// Matching payload type is accepted.
+			msg = &MessageClientMessageData{
+				Type:     tc.Type,
+				RoomType: "video",
+				Payload: StringMap{
+					"type": tc.Type,
+					"sdp":  tc.Sdp,
+				},
+			}
+			assert.NoError(msg.CheckValid())
+		})
+	}
 }
 
 func TestByeClientMessage(t *testing.T) {
