@@ -890,6 +890,13 @@ func (m *MessageClientMessageData) String() string {
 	return string(data)
 }
 
+// IsICECandidateAttribute returns true if the given attribute is an ICE
+// candidate. Other than "sdp.Attribute.IsICECandidate", the attribute name is
+// compared case-insensitive as Janus also accepts candidates with any case.
+func IsICECandidateAttribute(a sdp.Attribute) bool {
+	return strings.EqualFold(a.Key, "candidate")
+}
+
 func ParseSDP(s string) (*sdp.SessionDescription, error) {
 	var sdp sdp.SessionDescription
 	if err := sdp.UnmarshalString(s); err != nil {
@@ -900,7 +907,7 @@ func ParseSDP(s string) (*sdp.SessionDescription, error) {
 
 	for _, m := range sdp.MediaDescriptions {
 		for idx, a := range m.Attributes {
-			if !a.IsICECandidate() {
+			if !IsICECandidateAttribute(a) {
 				continue
 			}
 
@@ -1018,7 +1025,7 @@ func FilterSDPCandidates(s *sdp.SessionDescription, allowed *container.IPList, b
 	modified := false
 	for _, m := range s.MediaDescriptions {
 		m.Attributes = slices.DeleteFunc(m.Attributes, func(a sdp.Attribute) bool {
-			if !a.IsICECandidate() {
+			if !IsICECandidateAttribute(a) {
 				return false
 			}
 
