@@ -1451,6 +1451,124 @@ func Test_JanusRemotePublisherStartFailed(t *testing.T) {
 	assert.EqualValues(2, removed.Load())
 }
 
+type BlockingTestMcuController struct {
+	TestMcuController
+
+	entered chan struct{}
+	release chan error
+}
+
+func (c *BlockingTestMcuController) GetStreams(ctx context.Context) ([]sfu.PublisherStream, error) {
+	close(c.entered)
+	select {
+	case err := <-c.release:
+		if err != nil {
+			return nil, err
+		}
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	}
+	return c.TestMcuController.GetStreams(ctx)
+}
+
+func Test_JanusRemotePublisherNotBlocking(t *testing.T) {
+	t.Parallel()
+	assert := assert.New(t)
+	require := require.New(t)
+
+	mcu, gateway := newMcuJanusForTesting(t)
+	gateway.RegisterHandlers(map[string]janustest.JanusHandler{
+		"add_remote_publisher": func(room *janustest.JanusRoom, body, jsep api.StringMap) (any, *janus.ErrorMsg) {
+			return &janus.SuccessMsg{
+				PluginData: janus.PluginData{
+					Plugin: pluginVideoRoom,
+					Data: api.StringMap{
+						"id":        12345,
+						"port":      10000,
+						"rtcp_port": 10001,
+					},
+				},
+			}, nil
+		},
+		"remove_remote_publisher": func(room *janustest.JanusRoom, body, jsep api.StringMap) (any, *janus.ErrorMsg) {
+			return &janus.SuccessMsg{
+				PluginData: janus.PluginData{
+					Plugin: pluginVideoRoom,
+					Data:   api.StringMap{},
+				},
+			}, nil
+		},
+	})
+
+	ctx, cancel := context.WithTimeout(context.Background(), testTimeout)
+	defer cancel()
+
+	listener1 := &TestMcuListener{
+		id: "publisher-id",
+	}
+	blocking := &BlockingTestMcuController{
+		TestMcuController: TestMcuController{
+			id: listener1.id,
+		},
+		entered: make(chan struct{}),
+		release: make(chan error, 1),
+	}
+
+	blockedErr := make(chan error, 1)
+	go func() {
+		_, err := mcu.NewRemotePublisher(ctx, listener1, blocking, sfu.StreamTypeVideo)
+		blockedErr <- err
+	}()
+
+	select {
+	case <-blocking.entered:
+	case <-ctx.Done():
+		require.Fail("remote streams were not requested")
+	}
+
+	// Remote publishers of other streams can be created while the remote
+	// streams of the first publisher are requested.
+	listener2 := &TestMcuListener{
+		id: "other-publisher-id",
+	}
+	controller2 := &TestMcuController{
+		id: listener2.id,
+	}
+	pub2, err := mcu.NewRemotePublisher(ctx, listener2, controller2, sfu.StreamTypeVideo)
+	require.NoError(err)
+	defer pub2.Close(context.Background())
+
+	// Requests for the same stream wait for the pending request and retry with
+	// their own controller if it fails.
+	controller3 := &TestMcuController{
+		id: listener1.id,
+	}
+	pub3Ch := make(chan sfu.RemotePublisher, 1)
+	go func() {
+		pub, err := mcu.NewRemotePublisher(ctx, listener1, controller3, sfu.StreamTypeVideo)
+		assert.NoError(err)
+		pub3Ch <- pub
+	}()
+
+	streamsErr := errors.New("remote not reachable")
+	blocking.release <- streamsErr
+	select {
+	case err := <-blockedErr:
+		assert.ErrorIs(err, streamsErr)
+	case <-ctx.Done():
+		require.Fail("blocked request did not finish")
+	}
+
+	select {
+	case pub3 := <-pub3Ch:
+		if assert.NotNil(pub3) {
+			pub3.Close(context.Background())
+		}
+	case <-ctx.Done():
+		require.Fail("waiting request did not finish")
+	}
+}
+
 func Test_JanusPublisherDuplicate(t *testing.T) {
 	t.Parallel()
 	require := require.New(t)

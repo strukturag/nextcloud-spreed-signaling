@@ -296,6 +296,8 @@ type janusSFU struct {
 	publisherConnected async.Notifier
 	// +checklocks:mu
 	remotePublishers map[sfu.StreamId]*janusRemotePublisher
+	// +checklocks:mu
+	pendingRemotePublishers map[sfu.StreamId]chan struct{}
 
 	reconnectTimer    *time.Timer
 	reconnectInterval time.Duration
@@ -329,6 +331,8 @@ func NewJanusSFU(ctx context.Context, url string, config *goconf.ConfigFile) (sf
 		publishers:       make(map[sfu.StreamId]*janusPublisher),
 		publisherCreated: make(map[sfu.StreamId]*refcountCond),
 		remotePublishers: make(map[sfu.StreamId]*janusRemotePublisher),
+
+		pendingRemotePublishers: make(map[sfu.StreamId]chan struct{}),
 
 		createJanusGateway: func(ctx context.Context, wsURL string, listener janus.GatewayListener) (janus.GatewayInterface, error) {
 			return janus.NewGateway(ctx, wsURL, listener)
@@ -1054,13 +1058,51 @@ func (m *janusSFU) NewSubscriber(ctx context.Context, listener sfu.Listener, pub
 }
 
 func (m *janusSFU) getOrCreateRemotePublisher(ctx context.Context, controller sfu.RemotePublisherController, streamType sfu.StreamType, settings sfu.NewPublisherSettings) (*janusRemotePublisher, error) {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	pub, found := m.remotePublishers[sfu.GetStreamId(controller.PublisherId(), streamType)]
-	if found {
-		return pub, nil
+	key := sfu.GetStreamId(controller.PublisherId(), streamType)
+	for {
+		m.mu.Lock()
+		if pub, found := m.remotePublishers[key]; found {
+			m.mu.Unlock()
+			return pub, nil
+		}
+
+		pending, found := m.pendingRemotePublishers[key]
+		if !found {
+			pending = make(chan struct{})
+			m.pendingRemotePublishers[key] = pending
+			m.mu.Unlock()
+			break
+		}
+		m.mu.Unlock()
+
+		// Another request is creating the same remote publisher. If it fails
+		// (e.g. because of an unreachable remote url), it will be retried with
+		// the controller of this request.
+		select {
+		case <-pending:
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		}
 	}
 
+	// The lock is not held while creating the remote publisher as this involves
+	// requests to the remote proxy which could block other publishers and
+	// subscribers otherwise.
+	pub, err := m.createRemotePublisher(ctx, controller, streamType, settings)
+
+	m.mu.Lock()
+	pending := m.pendingRemotePublishers[key]
+	delete(m.pendingRemotePublishers, key)
+	if err == nil {
+		m.remotePublishers[key] = pub
+	}
+	m.mu.Unlock()
+	close(pending)
+
+	return pub, err
+}
+
+func (m *janusSFU) createRemotePublisher(ctx context.Context, controller sfu.RemotePublisherController, streamType sfu.StreamType, settings sfu.NewPublisherSettings) (*janusRemotePublisher, error) {
 	streams, err := controller.GetStreams(ctx)
 	if err != nil {
 		return nil, err
@@ -1107,7 +1149,7 @@ func (m *janusSFU) getOrCreateRemotePublisher(ctx context.Context, controller sf
 
 	signaler, releaseSignaler := m.publisherConnected.NewSignaler(string(sfu.GetStreamId(controller.PublisherId(), streamType)))
 
-	pub = &janusRemotePublisher{
+	pub := &janusRemotePublisher{
 		janusPublisher: janusPublisher{
 			janusClient: janusClient{
 				logger: m.logger,
@@ -1159,8 +1201,6 @@ func (m *janusSFU) getOrCreateRemotePublisher(ctx context.Context, controller sf
 		})
 		return nil, err
 	}
-
-	m.remotePublishers[sfu.GetStreamId(controller.PublisherId(), streamType)] = pub
 
 	return pub, nil
 }
