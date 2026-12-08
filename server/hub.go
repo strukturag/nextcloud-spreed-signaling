@@ -3521,6 +3521,11 @@ func (h *Hub) processMcuMessage(session *ClientSession, client_message *api.Clie
 			sendNotAllowed(session, client_message, "Not allowed to publish.")
 			return
 		}
+		if errors.Is(err, ErrNotInRoom) {
+			h.logger.Printf("Session %s is not in a room, not allowed to offer %s", session.PublicId(), data.RoomType)
+			sendNotAllowed(session, client_message, "Not allowed to publish.")
+			return
+		}
 	case "selectStream":
 		if session.PublicId() == message.Recipient.SessionId {
 			h.logger.Printf("Not selecting substream for own %s stream in session %s", data.RoomType, session.PublicId())

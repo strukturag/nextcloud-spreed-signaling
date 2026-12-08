@@ -970,6 +970,11 @@ func TestClientSession_GetOrCreatePublisherConcurrent(t *testing.T) {
 			client, hello := NewTestClientWithHello(ctx, t, server, hub, testDefaultUserId)
 			defer client.CloseWithBye()
 
+			roomId := "test-room"
+			roomMsg := MustSucceed2(t, client.JoinRoom, ctx, roomId)
+			require.Equal(roomId, roomMsg.Room.RoomId)
+			client.RunUntilJoined(ctx, hello.Hello)
+
 			session, ok := hub.GetSessionByPublicId(hello.Hello.SessionId).(*ClientSession)
 			require.True(ok)
 
@@ -1039,6 +1044,119 @@ func TestClientSession_GetOrCreatePublisherConcurrent(t *testing.T) {
 			}
 			assert.Same(received[0], session.GetPublisher(sfu.StreamTypeVideo))
 		})
+	}
+}
+
+func TestClientSession_PublishRequiresRoom(t *testing.T) {
+	t.Parallel()
+	require := require.New(t)
+	assert := assert.New(t)
+	hub, _, _, server := CreateHubForTest(t)
+
+	ctx, cancel := context.WithTimeout(context.Background(), testTimeout)
+	defer cancel()
+
+	mcu := test.NewSFU(t)
+	require.NoError(mcu.Start(ctx))
+	defer mcu.Stop()
+
+	hub.SetMcu(mcu)
+
+	client, hello := NewTestClientWithHello(ctx, t, server, hub, testDefaultUserId)
+	defer client.CloseWithBye()
+
+	recipient := api.MessageClientMessageRecipient{
+		Type:      "session",
+		SessionId: hello.Hello.SessionId,
+	}
+	offer := api.MessageClientMessageData{
+		Type:     "offer",
+		Sid:      "54321",
+		RoomType: string(sfu.StreamTypeVideo),
+		Payload: api.StringMap{
+			"sdp": mock.MockSdpOfferAudioAndVideo,
+		},
+	}
+
+	// Sessions that are not in a room may not publish.
+	require.NoError(client.SendMessage(recipient, offer))
+	msg := MustSucceed1(t, client.RunUntilMessage, ctx)
+	require.True(checkMessageError(t, msg, "not_allowed"))
+	assert.Nil(mcu.GetPublisher(hello.Hello.SessionId))
+
+	session, ok := hub.GetSessionByPublicId(hello.Hello.SessionId).(*ClientSession)
+	require.True(ok)
+	assert.Nil(session.GetPublisher(sfu.StreamTypeVideo))
+
+	roomId := "test-room"
+	roomMsg := MustSucceed2(t, client.JoinRoom, ctx, roomId)
+	require.Equal(roomId, roomMsg.Room.RoomId)
+	client.RunUntilJoined(ctx, hello.Hello)
+
+	// Publishing is possible after joining the room.
+	require.NoError(client.SendMessage(recipient, offer))
+	require.True(client.RunUntilAnswer(ctx, mock.MockSdpAnswerAudioAndVideo))
+	assert.NotNil(session.GetPublisher(sfu.StreamTypeVideo))
+}
+
+func TestClientSession_LeaveRoomWhileCreatingPublisher(t *testing.T) {
+	t.Parallel()
+	require := require.New(t)
+	assert := assert.New(t)
+	hub, _, _, server := CreateHubForTest(t)
+
+	ctx, cancel := context.WithTimeout(context.Background(), testTimeout)
+	defer cancel()
+
+	mcu := &blockingPublisherSFU{
+		SFU:     test.NewSFU(t),
+		results: make(chan error),
+	}
+
+	client, hello := NewTestClientWithHello(ctx, t, server, hub, testDefaultUserId)
+	defer client.CloseWithBye()
+
+	roomId := "test-room"
+	roomMsg := MustSucceed2(t, client.JoinRoom, ctx, roomId)
+	require.Equal(roomId, roomMsg.Room.RoomId)
+	client.RunUntilJoined(ctx, hello.Hello)
+
+	session, ok := hub.GetSessionByPublicId(hello.Hello.SessionId).(*ClientSession)
+	require.True(ok)
+
+	data := &api.MessageClientMessageData{
+		Sid:      "12345",
+		RoomType: string(sfu.StreamTypeVideo),
+	}
+
+	type result struct {
+		publisher sfu.Publisher
+		err       error
+	}
+	results := make(chan result, 1)
+	go func() {
+		pub, err := session.GetOrCreatePublisher(ctx, mcu, sfu.StreamTypeVideo, data)
+		results <- result{pub, err}
+	}()
+
+	assert.Eventually(func() bool {
+		return mcu.created.Load() == 1
+	}, testTimeout, time.Millisecond)
+
+	// Leave the room while the publisher is being created.
+	roomMsg = MustSucceed2(t, client.JoinRoom, ctx, "")
+	require.Empty(roomMsg.Room.RoomId)
+	require.Nil(session.GetRoom())
+
+	mcu.results <- nil
+	res := <-results
+	require.ErrorIs(res.err, ErrNotInRoom)
+	assert.Nil(res.publisher)
+	assert.Nil(session.GetPublisher(sfu.StreamTypeVideo))
+
+	// The publisher that was created in the meantime has been closed.
+	if pub := mcu.GetPublisher(hello.Hello.SessionId); assert.NotNil(pub) {
+		assert.Eventually(pub.IsClosed, testTimeout, time.Millisecond)
 	}
 }
 
