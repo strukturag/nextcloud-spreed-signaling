@@ -1402,6 +1402,137 @@ func TestClientHelloV2_ExpiresAtMissing(t *testing.T) {
 	}
 }
 
+func TestClientHelloV2_Issuer(t *testing.T) {
+	t.Parallel()
+
+	testcases := []struct {
+		name   string
+		issuer func(server *httptest.Server) string
+		skip   bool
+		valid  bool
+	}{
+		{
+			name:   "same_backend",
+			issuer: func(server *httptest.Server) string { return server.URL + "/one/" },
+			valid:  true,
+		},
+		{
+			name:   "same_backend_no_trailing_slash",
+			issuer: func(server *httptest.Server) string { return server.URL + "/one" },
+			valid:  true,
+		},
+		{
+			name:   "same_backend_uppercase",
+			issuer: func(server *httptest.Server) string { return strings.ToUpper(server.URL) + "/one/" },
+			valid:  true,
+		},
+		{
+			name:   "other_backend",
+			issuer: func(server *httptest.Server) string { return server.URL + "/two/" },
+		},
+		{
+			name:   "other_backend_dot_segments",
+			issuer: func(server *httptest.Server) string { return server.URL + "/one/../two/" },
+		},
+		{
+			name:   "unknown_backend",
+			issuer: func(server *httptest.Server) string { return server.URL + "/three/" },
+		},
+		{
+			name:   "other_host",
+			issuer: func(server *httptest.Server) string { return "https://other.domain.invalid/one/" },
+		},
+		{
+			name: "userinfo",
+			issuer: func(server *httptest.Server) string {
+				return strings.Replace(server.URL, "://", "://user@", 1) + "/one/"
+			},
+		},
+		{
+			name:   "missing",
+			issuer: func(server *httptest.Server) string { return "" },
+		},
+		{
+			name:   "invalid",
+			issuer: func(server *httptest.Server) string { return "invalid" },
+		},
+		{
+			name:   "other_backend_skip_check",
+			issuer: func(server *httptest.Server) string { return server.URL + "/two/" },
+			skip:   true,
+			valid:  true,
+		},
+		{
+			name:   "missing_skip_check",
+			issuer: func(server *httptest.Server) string { return "" },
+			skip:   true,
+			valid:  true,
+		},
+	}
+
+	for _, tc := range testcases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			require := require.New(t)
+			assert := assert.New(t)
+
+			hub, _, r, server := CreateHubForTestWithConfig(t, func(server *httptest.Server) (*goconf.ConfigFile, error) {
+				config, err := getTestConfigWithMultipleBackends(server)
+				if err != nil {
+					return nil, err
+				}
+
+				if tc.skip {
+					config.AddOption("backend", "skipissuercheck", "true")
+				}
+				return config, nil
+			})
+			registerBackendHandlerUrl(t, r, "/one")
+			registerBackendHandlerUrl(t, r, "/two")
+
+			var capabilitiesRequests atomic.Int32
+			r.Use(func(next http.Handler) http.Handler {
+				return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					if strings.HasSuffix(r.URL.Path, "/cloud/capabilities") {
+						capabilitiesRequests.Add(1)
+					}
+					next.ServeHTTP(w, r)
+				})
+			})
+
+			client := NewTestClient(t, server, hub)
+			defer client.CloseWithBye()
+
+			now := time.Now()
+			token, err := client.CreateHelloV2TokenWithIssuer(tc.issuer(server), testDefaultUserId, now, now.Add(time.Minute), api.StringMap{
+				"displayname": "Displayname " + testDefaultUserId,
+			})
+			require.NoError(err)
+
+			params := api.HelloV2AuthParams{
+				Token: token,
+			}
+			require.NoError(client.SendHelloParams(server.URL+"/one", api.HelloVersionV2, "", nil, params))
+
+			ctx, cancel := context.WithTimeout(context.Background(), testTimeout)
+			defer cancel()
+
+			if tc.valid {
+				if hello, ok := client.RunUntilHello(ctx); ok {
+					assert.Equal(testDefaultUserId, hello.Hello.UserId, "%+v", hello.Hello)
+					assert.NotEmpty(hello.Hello.SessionId, "%+v", hello.Hello)
+				}
+			} else {
+				if err, ok := client.RunUntilError(ctx, InvalidToken.Code); ok {
+					assert.NotEmpty(err.Message)
+				}
+				// No request must be sent to fetch the key for invalid issuers.
+				assert.EqualValues(0, capabilitiesRequests.Load())
+			}
+		})
+	}
+}
+
 func TestClientHelloV2_CachedCapabilities(t *testing.T) {
 	t.Parallel()
 	for _, algo := range testHelloV2Algorithms {

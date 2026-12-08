@@ -239,6 +239,7 @@ type Hub struct {
 
 	skipFederationVerify atomic.Bool
 	federationTimeout    atomic.Int64
+	skipIssuerCheck      atomic.Bool
 
 	allowedCandidates atomic.Pointer[container.IPList]
 	blockedCandidates atomic.Pointer[container.IPList]
@@ -495,6 +496,7 @@ func NewHub(ctx context.Context, cfg *goconf.ConfigFile, events events.AsyncEven
 	hub.geoipOverrides.Store(geoipOverrides)
 	hub.loadTimeouts(cfg)
 	hub.loadSkipFederationVerify(cfg, false)
+	hub.loadSkipIssuerCheck(cfg, false)
 	hub.loadInternalClientsSecret(cfg)
 
 	hub.setWelcomeMessage(&api.ServerMessage{
@@ -630,6 +632,19 @@ func (h *Hub) loadSkipFederationVerify(cfg *goconf.ConfigFile, fromReload bool) 
 	}
 }
 
+func (h *Hub) loadSkipIssuerCheck(cfg *goconf.ConfigFile, fromReload bool) {
+	skipIssuerCheck, _ := cfg.GetBool("backend", "skipissuercheck")
+	if prev := h.skipIssuerCheck.Swap(skipIssuerCheck); fromReload && prev == skipIssuerCheck {
+		return
+	}
+
+	if skipIssuerCheck {
+		h.logger.Println("WARNING: Token issuer check is disabled!")
+	} else if fromReload {
+		h.logger.Println("Token issuer check is enabled")
+	}
+}
+
 func getMaxConcurrentRequestsPerHost(cfg *goconf.ConfigFile) int {
 	maxConcurrentRequestsPerHost, _ := cfg.GetInt("backend", "connectionsperhost")
 	if maxConcurrentRequestsPerHost <= 0 {
@@ -690,6 +705,7 @@ func (h *Hub) Reload(ctx context.Context, config *goconf.ConfigFile) {
 	h.loadInternalClientsSecret(config)
 	h.loadTimeouts(config)
 	h.loadSkipFederationVerify(config, true)
+	h.loadSkipIssuerCheck(config, true)
 
 	trustedProxies, _ := config.GetString("app", "trustedproxies")
 	if trustedProxiesIps, err := container.ParseIPList(trustedProxies); err == nil {
@@ -1614,7 +1630,10 @@ func (h *Hub) processHelloV1(ctx context.Context, client ClientWithSession, mess
 	return backend, &auth, nil
 }
 
-func (h *Hub) parseBackendToken(ctx context.Context, token string, claims jwt.Claims, url *url.URL) (*jwt.Token, error) {
+// parseBackendToken parses and validates the given token. The token must have
+// been issued by the given backend, the key to validate the signature is taken
+// from the capabilities of the given url.
+func (h *Hub) parseBackendToken(ctx context.Context, token string, claims jwt.Claims, url *url.URL, backend *talk.Backend) (*jwt.Token, error) {
 	t, err := jwt.ParseWithClaims(token, claims, func(token *jwt.Token) (any, error) {
 		// Only public-private-key algorithms are supported.
 		var loadKeyFunc func([]byte) (any, error)
@@ -1652,6 +1671,12 @@ func (h *Hub) parseBackendToken(ctx context.Context, token string, claims jwt.Cl
 		default:
 			h.logger.Printf("Unexpected signing method: %v", token.Header["alg"])
 			return nil, fmt.Errorf("unexpected signing method: %v", token.Header["alg"])
+		}
+
+		// Check the (not yet verified) issuer before fetching the key, so no
+		// requests are sent for tokens of other / unknown backends.
+		if err := h.checkTokenIssuer(token, backend); err != nil {
+			return nil, err
 		}
 
 		// Run in timeout context to prevent blocking too long.
@@ -1720,6 +1745,52 @@ func (h *Hub) parseBackendToken(ctx context.Context, token string, claims jwt.Cl
 	return t, nil
 }
 
+// getTokenIssuerBackend returns the "iss" claim of the given token and the
+// backend configured for it. The backend is nil if the issuer is missing,
+// invalid or doesn't belong to a configured backend.
+func (h *Hub) getTokenIssuerBackend(token *jwt.Token) (string, *talk.Backend) {
+	issuer, err := token.Claims.GetIssuer()
+	if err != nil || issuer == "" {
+		return issuer, nil
+	}
+
+	u, err := url.Parse(issuer)
+	if err != nil || u.Scheme == "" || u.Host == "" || u.User != nil {
+		return issuer, nil
+	}
+
+	// Nextcloud sends its base url as issuer, normalize it so it can be matched
+	// against the configured backend urls.
+	u = &url.URL{
+		Scheme: strings.ToLower(u.Scheme),
+		Host:   strings.ToLower(u.Host),
+		Path:   cleanFederationUrlPath(u.Path),
+	}
+	return issuer, h.backend.GetBackend(u)
+}
+
+// checkTokenIssuer checks that the "iss" claim of the given token belongs to
+// the given backend, i.e. the token was issued by the Nextcloud instance the
+// session is authenticated against.
+func (h *Hub) checkTokenIssuer(token *jwt.Token, backend *talk.Backend) error {
+	issuer, issuerBackend := h.getTokenIssuerBackend(token)
+	if backend != nil && issuerBackend != nil && issuerBackend.Id() == backend.Id() {
+		return nil
+	}
+
+	var backendId string
+	if backend != nil {
+		backendId = backend.Id()
+	}
+	if h.skipIssuerCheck.Load() {
+		h.logger.Printf("WARNING: Token issuer \"%s\" doesn't match backend %s, ignoring as issuer check is disabled", issuer, backendId)
+		return nil
+	}
+
+	h.logger.Printf("Token issuer \"%s\" doesn't match backend %s", issuer, backendId)
+	return InvalidToken
+}
+
 func (h *Hub) processHelloV2(ctx context.Context, client ClientWithSession, message *api.ClientMessage) (*talk.Backend, *talk.BackendClientResponse, error) {
 	url := message.Hello.Auth.ParsedUrl
 	backend := h.backend.GetBackend(url)
@@ -1743,7 +1814,7 @@ func (h *Hub) processHelloV2(ctx context.Context, client ClientWithSession, mess
 	default:
 		return nil, nil, InvalidClientType
 	}
-	token, err := h.parseBackendToken(ctx, tokenString, tokenClaims, url)
+	token, err := h.parseBackendToken(ctx, tokenString, tokenClaims, url, backend)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -1982,7 +2053,7 @@ func (h *Hub) newRoomResponse(message *api.ClientMessage, room *Room) *api.Serve
 }
 
 func (h *Hub) processFederationSignalingAuthV1(ctx context.Context, session Session, federation *api.RoomFederationMessage) error {
-	token, err := h.parseBackendToken(ctx, federation.Auth.Token, &api.RoomFederationAuthClaimsV1{}, session.ParsedBackendUrl())
+	token, err := h.parseBackendToken(ctx, federation.Auth.Token, &api.RoomFederationAuthClaimsV1{}, session.ParsedBackendUrl(), session.Backend())
 	if err != nil {
 		return err
 	}

@@ -412,6 +412,10 @@ func (c *TestClient) SendHelloV2WithFeatures(userid string, features []string) e
 }
 
 func (c *TestClient) CreateHelloV2TokenWithUserdata(userid string, issuedAt time.Time, expiresAt time.Time, userdata api.StringMap) (string, error) {
+	return c.CreateHelloV2TokenWithIssuer(c.server.URL, userid, issuedAt, expiresAt, userdata)
+}
+
+func (c *TestClient) CreateHelloV2TokenWithIssuer(issuer string, userid string, issuedAt time.Time, expiresAt time.Time, userdata api.StringMap) (string, error) {
 	data, err := json.Marshal(userdata)
 	if err != nil {
 		return "", err
@@ -419,7 +423,7 @@ func (c *TestClient) CreateHelloV2TokenWithUserdata(userid string, issuedAt time
 
 	claims := &api.HelloV2TokenClaims{
 		RegisteredClaims: jwt.RegisteredClaims{
-			Issuer:  c.server.URL,
+			Issuer:  issuer,
 			Subject: userid,
 		},
 		UserData: data,
