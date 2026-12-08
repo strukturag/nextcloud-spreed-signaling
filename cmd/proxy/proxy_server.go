@@ -1321,6 +1321,12 @@ func (s *ProxyServer) processCommand(ctx context.Context, client *ProxyClient, s
 				return
 			}
 
+			if publisher.Controller() != controller {
+				// An existing publisher (with its own controller) is used, so the
+				// controller of this request will never be stopped.
+				s.removeRemotePublisher(controller)
+			}
+
 			defer func() {
 				go publisher.Close(context.Background())
 			}()

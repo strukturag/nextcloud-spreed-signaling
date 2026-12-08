@@ -1164,6 +1164,10 @@ func (p *TestRemotePublisher) Port() int {
 	return 1
 }
 
+func (p *TestRemotePublisher) Controller() sfu.RemotePublisherController {
+	return p.controller
+}
+
 func (p *TestRemotePublisher) RtcpPort() int {
 	return 2
 }
@@ -1339,6 +1343,105 @@ func TestProxyRemoteSubscriber(t *testing.T) {
 		}
 	}
 
+	assert.False(proxyServer.hasRemotePublishers())
+}
+
+type existingRemotePublisherController struct {
+	publisherId api.PublicSessionId
+}
+
+func (c *existingRemotePublisherController) PublisherId() api.PublicSessionId {
+	return c.publisherId
+}
+
+func (c *existingRemotePublisherController) StartPublishing(ctx context.Context, publisher sfu.RemotePublisherProperties) error {
+	return nil
+}
+
+func (c *existingRemotePublisherController) StopPublishing(ctx context.Context, publisher sfu.RemotePublisherProperties) error {
+	return nil
+}
+
+func (c *existingRemotePublisherController) GetStreams(ctx context.Context) ([]sfu.PublisherStream, error) {
+	return nil, nil
+}
+
+// ExistingRemotePublisherTestMCU simulates reusing an existing remote publisher
+// which was created with a different controller.
+type ExistingRemotePublisherTestMCU struct {
+	RemoteSubscriberTestMCU
+}
+
+func (m *ExistingRemotePublisherTestMCU) NewRemotePublisher(ctx context.Context, listener sfu.Listener, controller sfu.RemotePublisherController, streamType sfu.StreamType) (sfu.RemotePublisher, error) {
+	return m.RemoteSubscriberTestMCU.NewRemotePublisher(ctx, listener, &existingRemotePublisherController{
+		publisherId: controller.PublisherId(),
+	}, streamType)
+}
+
+func TestProxyRemoteSubscriberExistingPublisher(t *testing.T) {
+	t.Parallel()
+	assert := assert.New(t)
+	require := require.New(t)
+	proxyServer, key, server := newProxyServerForTest(t)
+
+	mcu := &ExistingRemotePublisherTestMCU{
+		RemoteSubscriberTestMCU: *NewRemoteSubscriberTestMCU(t),
+	}
+	proxyServer.mcu = mcu
+	proxyServer.remoteToken.Store(&remoteToken{
+		id:  "token",
+		key: key,
+	})
+	proxyServer.remoteHostname.Store(new("test-hostname"))
+
+	ctx, cancel := context.WithTimeout(context.Background(), testTimeout)
+	defer cancel()
+
+	client := NewProxyTestClient(ctx, t, server.URL)
+	defer client.CloseWithBye()
+
+	require.NoError(client.SendHello(key))
+
+	if hello, err := client.RunUntilHello(ctx); assert.NoError(err) {
+		assert.NotEmpty(hello.Hello.SessionId, "%+v", hello)
+	}
+
+	_, err := client.RunUntilLoad(ctx, 0)
+	assert.NoError(err)
+
+	publisherId := api.PublicSessionId("the-publisher-id")
+	claims := &proxy.TokenClaims{
+		RegisteredClaims: jwt.RegisteredClaims{
+			IssuedAt: jwt.NewNumericDate(time.Now().Add(-maxTokenAge / 2)),
+			Issuer:   TokenIdForTest,
+			Subject:  string(publisherId),
+		},
+	}
+	token := jwt.NewWithClaims(jwt.SigningMethodRS256, claims)
+	tokenString, err := token.SignedString(key)
+	require.NoError(err)
+
+	require.NoError(client.WriteJSON(&proxy.ClientMessage{
+		Id:   "2345",
+		Type: "command",
+		Command: &proxy.CommandClientMessage{
+			Type:        "create-subscriber",
+			StreamType:  sfu.StreamTypeVideo,
+			PublisherId: publisherId,
+			RemoteUrl:   "https://remote-hostname",
+			RemoteToken: tokenString,
+		},
+	}))
+
+	if message, err := client.RunUntilMessage(ctx); assert.NoError(err) {
+		assert.Equal("2345", message.Id)
+		if err := checkMessageType(message, "command"); assert.NoError(err) {
+			require.NotEmpty(message.Command.Id)
+		}
+	}
+
+	// The controller of the request is not used by the existing publisher, so
+	// it must not be kept registered.
 	assert.False(proxyServer.hasRemotePublishers())
 }
 

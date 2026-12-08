@@ -57,6 +57,10 @@ func (p *janusRemotePublisher) Port() int {
 	return p.port
 }
 
+func (p *janusRemotePublisher) Controller() sfu.RemotePublisherController {
+	return p.controller
+}
+
 func (p *janusRemotePublisher) RtcpPort() int {
 	return p.rtcpPort
 }

@@ -253,6 +253,11 @@ type RemotePublisher interface {
 	Client
 
 	RemotePublisherProperties
+
+	// Controller returns the controller that is used by the publisher. This can
+	// be different from the controller passed when creating the publisher if an
+	// existing publisher for the same stream is reused.
+	Controller() RemotePublisherController
 }
 
 type RemoteSubscriber interface {
