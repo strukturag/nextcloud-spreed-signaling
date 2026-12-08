@@ -2305,7 +2305,10 @@ func (h *Hub) processRoom(sess Session, message *api.ClientMessage) {
 			return
 		}
 
-		session.SetFederationClient(client)
+		if !session.SetFederationClient(client) {
+			h.logger.Printf("Session %s was closed while joining federated room %s", session.PublicId(), roomId)
+			return
+		}
 		client.signalReady()
 
 		// Prefix room session id to allow using the same signaling server for two Nextcloud instances during development.
@@ -2316,6 +2319,11 @@ func (h *Hub) processRoom(sess Session, message *api.ClientMessage) {
 
 		h.mu.Lock()
 		defer h.mu.Unlock()
+		if session.Context().Err() != nil || client.closer.IsClosed() {
+			// The session or client was closed concurrently and already removed
+			// from the maps, don't add them again.
+			return
+		}
 		h.federatedSessions[session] = true
 		h.federationClients[client] = true
 		return

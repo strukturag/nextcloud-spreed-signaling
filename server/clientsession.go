@@ -424,8 +424,16 @@ func (s *ClientSession) GetFederationClient() *FederationClient {
 	return s.federation.Load()
 }
 
-func (s *ClientSession) SetFederationClient(federation *FederationClient) {
+// SetFederationClient sets the federation client of the session. Returns
+// "false" if the session has been closed, the given client is closed then.
+func (s *ClientSession) SetFederationClient(federation *FederationClient) bool {
 	s.mu.Lock()
+	if federation != nil && s.ctx.Err() != nil {
+		s.mu.Unlock()
+		federation.Close()
+		return false
+	}
+
 	s.doLeaveRoom(true)
 	s.onRoomSet(federation != nil, time.Now())
 	prev := s.federation.Swap(federation)
@@ -437,6 +445,18 @@ func (s *ClientSession) SetFederationClient(federation *FederationClient) {
 	if prev != nil && prev != federation {
 		prev.Close()
 	}
+
+	if federation != nil && s.ctx.Err() != nil {
+		// The session was closed concurrently. Closing cancels the context before
+		// resetting the federation client, so either the session already closed
+		// the client or it must be closed here.
+		if s.federation.CompareAndSwap(federation, nil) {
+			federation.Close()
+		}
+		return false
+	}
+
+	return true
 }
 
 // resetFederationClient resets the room state of the session if it is still

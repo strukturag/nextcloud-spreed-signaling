@@ -2296,6 +2296,32 @@ func Test_FederationCloseWithPendingMessages(t *testing.T) {
 	}
 }
 
+func Test_FederationClientOnClosedSession(t *testing.T) {
+	t.Parallel()
+	assert := assert.New(t)
+	require := require.New(t)
+	ctx, cancel := context.WithTimeout(context.Background(), testTimeout)
+	defer cancel()
+	s := newFederationTestSetup(ctx, t)
+
+	msg := s.message("join-room-fed")
+	require.NoError(msg.CheckValid())
+	fed, err := NewFederationClient(ctx, s.hub2, s.session2, msg)
+	require.NoError(err)
+
+	// The session is closed while the federation client was being created, so
+	// it must not be attached to the session and must be closed.
+	s.session2.Close()
+	assert.False(s.session2.SetFederationClient(fed))
+	assert.True(fed.closer.IsClosed())
+	assert.Nil(s.session2.GetFederationClient())
+
+	s.hub2.mu.Lock()
+	defer s.hub2.mu.Unlock()
+	assert.NotContains(s.hub2.federationClients, fed)
+	assert.NotContains(s.hub2.federatedSessions, s.session2)
+}
+
 func createFederationSignalingAuthTokenForTest(t *testing.T, key any, issuer string, issuedAt time.Time, expiresAt time.Time, signalingUrl string, nextcloudUrl string) string {
 	t.Helper()
 	claims := &api.RoomFederationAuthClaimsV1{
