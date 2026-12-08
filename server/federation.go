@@ -49,6 +49,10 @@ const (
 
 	initialFederationReconnectInterval = 100 * time.Millisecond
 	maxFederationReconnectInterval     = 8 * time.Second
+
+	// Maximum time to wait for the remote server to confirm the close request
+	// before closing the connection.
+	federationCloseTimeout = 5 * time.Second
 )
 
 var (
@@ -101,8 +105,11 @@ type FederationClient struct {
 	dialer *websocket.Dialer
 	url    string
 	// +checklocks:mu
-	conn   *websocket.Conn
-	closer *internal.Closer
+	conn *websocket.Conn
+	// Closed when the read pump of "conn" has terminated.
+	// +checklocks:mu
+	readDone chan struct{}
+	closer   *internal.Closer
 	// +checklocks:mu
 	reconnectDelay time.Duration
 	reconnecting   atomic.Bool
@@ -283,10 +290,13 @@ func (c *FederationClient) connect(ctx context.Context) error {
 	}
 
 	c.conn = conn
+	readDone := make(chan struct{})
+	c.readDone = readDone
 
+	c.hub.readPumpActive.Add(1)
 	go func() {
-		c.hub.readPumpActive.Add(1)
 		defer c.hub.readPumpActive.Add(-1)
+		defer close(readDone)
 
 		c.readPump(conn)
 	}()
@@ -394,13 +404,35 @@ func (c *FederationClient) closeConnection(withBye bool) {
 		c.logger.Printf("Error sending close message on federation connection to %s: %s", c.URL(), err)
 	}
 
-	if err := c.conn.Close(); err != nil && !isClosedError(err) {
-		c.logger.Printf("Error closing federation connection to %s: %s", c.URL(), err)
-	} else {
-		c.logger.Printf("Closed federation connection to %s for %s", c.URL(), c.session.PublicId())
+	conn := c.conn
+	readDone := c.readDone
+	c.conn = nil
+	c.readDone = nil
+
+	closeConn := func() {
+		if err := conn.Close(); err != nil && !isClosedError(err) {
+			c.logger.Printf("Error closing federation connection to %s: %s", c.URL(), err)
+		} else {
+			c.logger.Printf("Closed federation connection to %s for %s", c.URL(), c.session.PublicId())
+		}
 	}
 
-	c.conn = nil
+	if !withBye || readDone == nil {
+		closeConn()
+		return
+	}
+
+	// Wait for the remote server to confirm the close request before closing
+	// the connection. Closing it while it still has unread data would reset it,
+	// and the remote server could lose the "bye" message. The read pump drains
+	// the connection until the remote server closes it.
+	go func() {
+		select {
+		case <-readDone:
+		case <-time.After(federationCloseTimeout):
+		}
+		closeConn()
+	}()
 }
 
 func (c *FederationClient) resetReconnect() {
@@ -499,8 +531,9 @@ func (c *FederationClient) readPump(conn *websocket.Conn) {
 		if c.closer.IsClosed() {
 			// Connection closed locally, ignore remaining messages (e.g. the
 			// "bye" response from the remote server) as they must not be
-			// forwarded to the session.
-			break
+			// forwarded to the session. Continue reading until the remote server
+			// closes the connection.
+			continue
 		}
 
 		var msg api.ServerMessage
