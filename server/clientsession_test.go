@@ -1160,6 +1160,204 @@ func TestClientSession_LeaveRoomWhileCreatingPublisher(t *testing.T) {
 	}
 }
 
+func TestClientSession_ChangesWhileCreatingPublisher(t *testing.T) {
+	t.Parallel()
+
+	testcases := map[string]struct {
+		change func(t *testing.T, session *ClientSession)
+		check  func(t *testing.T, err error)
+	}{
+		"leaveCall": {
+			change: func(t *testing.T, session *ClientSession) {
+				session.leaveCall(session.GetRoom())
+			},
+			check: func(t *testing.T, err error) {
+				assert.ErrorIs(t, err, ErrMediaReleased)
+			},
+		},
+		"permissionRevoked": {
+			change: func(t *testing.T, session *ClientSession) {
+				session.SetPermissions(nil)
+			},
+			check: func(t *testing.T, err error) {
+				var permErr *PermissionError
+				if assert.ErrorAs(t, err, &permErr) {
+					assert.Equal(t, api.PERMISSION_MAY_PUBLISH_SCREEN, permErr.permission)
+				}
+			},
+		},
+	}
+
+	for name, tc := range testcases {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			require := require.New(t)
+			assert := assert.New(t)
+			hub, _, _, server := CreateHubForTest(t)
+
+			ctx, cancel := context.WithTimeout(context.Background(), testTimeout)
+			defer cancel()
+
+			mcu := &blockingPublisherSFU{
+				SFU:     test.NewSFU(t),
+				results: make(chan error),
+			}
+
+			client, hello := NewTestClientWithHello(ctx, t, server, hub, testDefaultUserId)
+			defer client.CloseWithBye()
+
+			roomId := "test-room"
+			roomMsg := MustSucceed2(t, client.JoinRoom, ctx, roomId)
+			require.Equal(roomId, roomMsg.Room.RoomId)
+			client.RunUntilJoined(ctx, hello.Hello)
+
+			session, ok := hub.GetSessionByPublicId(hello.Hello.SessionId).(*ClientSession)
+			require.True(ok)
+			session.SetPermissions([]api.Permission{api.PERMISSION_MAY_PUBLISH_SCREEN})
+
+			data := &api.MessageClientMessageData{
+				Sid:      "12345",
+				RoomType: string(sfu.StreamTypeScreen),
+			}
+
+			type result struct {
+				publisher sfu.Publisher
+				err       error
+			}
+			results := make(chan result, 1)
+			go func() {
+				pub, err := session.GetOrCreatePublisher(ctx, mcu, sfu.StreamTypeScreen, data)
+				results <- result{pub, err}
+			}()
+
+			assert.Eventually(func() bool {
+				return mcu.created.Load() == 1
+			}, testTimeout, time.Millisecond)
+
+			tc.change(t, session)
+
+			mcu.results <- nil
+			res := <-results
+			tc.check(t, res.err)
+			assert.Nil(res.publisher)
+			assert.Nil(session.GetPublisher(sfu.StreamTypeScreen))
+
+			// The publisher that was created in the meantime has been closed.
+			if pub := mcu.GetPublisher(hello.Hello.SessionId); assert.NotNil(pub) {
+				assert.Eventually(pub.IsClosed, testTimeout, time.Millisecond)
+			}
+		})
+	}
+}
+
+type blockingSubscriberSFU struct {
+	*test.SFU
+
+	created atomic.Int32
+	// Receives an error (or nil) for each subscriber to create.
+	results chan error
+}
+
+func (m *blockingSubscriberSFU) NewSubscriber(ctx context.Context, listener sfu.Listener, publisher api.PublicSessionId, streamType sfu.StreamType, initiator sfu.Initiator) (sfu.Subscriber, error) {
+	m.created.Add(1)
+	select {
+	case err := <-m.results:
+		if err != nil {
+			return nil, err
+		}
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	}
+
+	return m.SFU.NewSubscriber(ctx, listener, publisher, streamType, initiator)
+}
+
+func TestClientSession_ChangesWhileCreatingSubscriber(t *testing.T) {
+	t.Parallel()
+
+	testcases := map[string]struct {
+		change func(t *testing.T, client *TestClient, session *ClientSession)
+		err    error
+	}{
+		"leaveRoom": {
+			change: func(t *testing.T, client *TestClient, session *ClientSession) {
+				ctx, cancel := context.WithTimeout(context.Background(), testTimeout)
+				defer cancel()
+
+				roomMsg := MustSucceed2(t, client.JoinRoom, ctx, "")
+				require.Empty(t, roomMsg.Room.RoomId)
+				require.Nil(t, session.GetRoom())
+			},
+			err: ErrNotInRoom,
+		},
+		"leaveCall": {
+			change: func(t *testing.T, client *TestClient, session *ClientSession) {
+				session.leaveCall(session.GetRoom())
+			},
+			err: ErrMediaReleased,
+		},
+	}
+
+	for name, tc := range testcases {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			require := require.New(t)
+			assert := assert.New(t)
+			hub, _, _, server := CreateHubForTest(t)
+
+			ctx, cancel := context.WithTimeout(context.Background(), testTimeout)
+			defer cancel()
+
+			mcu := &blockingSubscriberSFU{
+				SFU:     test.NewSFU(t),
+				results: make(chan error),
+			}
+
+			client, hello := NewTestClientWithHello(ctx, t, server, hub, testDefaultUserId)
+			defer client.CloseWithBye()
+
+			roomId := "test-room"
+			roomMsg := MustSucceed2(t, client.JoinRoom, ctx, roomId)
+			require.Equal(roomId, roomMsg.Room.RoomId)
+			client.RunUntilJoined(ctx, hello.Hello)
+
+			session, ok := hub.GetSessionByPublicId(hello.Hello.SessionId).(*ClientSession)
+			require.True(ok)
+
+			publisherId := api.PublicSessionId("the-publisher")
+			_, err := mcu.NewPublisher(ctx, session, publisherId, "12345", sfu.StreamTypeVideo, sfu.NewPublisherSettings{}, nil)
+			require.NoError(err)
+
+			type result struct {
+				subscriber sfu.Subscriber
+				err        error
+			}
+			results := make(chan result, 1)
+			go func() {
+				sub, err := session.GetOrCreateSubscriber(ctx, mcu, publisherId, sfu.StreamTypeVideo)
+				results <- result{sub, err}
+			}()
+
+			assert.Eventually(func() bool {
+				return mcu.created.Load() == 1
+			}, testTimeout, time.Millisecond)
+
+			tc.change(t, client, session)
+
+			mcu.results <- nil
+			res := <-results
+			require.ErrorIs(res.err, tc.err)
+			assert.Nil(res.subscriber)
+			assert.Nil(session.GetSubscriber(publisherId, sfu.StreamTypeVideo))
+
+			// The subscriber that was created in the meantime has been closed.
+			if sub := mcu.GetSubscriber(publisherId, sfu.StreamTypeVideo); assert.NotNil(sub) {
+				assert.Eventually(sub.IsClosed, testTimeout, time.Millisecond)
+			}
+		})
+	}
+}
+
 // newLargeTestMessage returns a message with a payload of the given size.
 func newLargeTestMessage(size int) *api.ServerMessage {
 	data := json.RawMessage(`"` + strings.Repeat("x", size) + `"`)

@@ -68,6 +68,10 @@ var (
 	// ErrNotInRoom is returned if a session tries to publish media while not
 	// being joined to a room.
 	ErrNotInRoom = errors.New("not in a room")
+
+	// ErrMediaReleased is returned if the publishers / subscribers of a session
+	// were released (e.g. because it left the call) while a new one was created.
+	ErrMediaReleased = errors.New("media of session released") // +checklocksignore: Global readonly variable.
 )
 
 type pendingRoomRequest struct {
@@ -136,6 +140,9 @@ type ClientSession struct {
 	creatingPublishers map[sfu.StreamType]bool
 	// +checklocks:mu
 	subscribers map[sfu.StreamId]sfu.Subscriber
+	// Incremented whenever the publishers / subscribers are released.
+	// +checklocks:mu
+	sfuGeneration uint64
 
 	// +checklocks:mu
 	pendingClientMessages []*api.ServerMessage
@@ -492,6 +499,7 @@ func (s *ClientSession) getRoomJoinTime() time.Time {
 
 // +checklocks:s.mu
 func (s *ClientSession) releaseMcuObjects() {
+	s.sfuGeneration++
 	if len(s.publishers) > 0 {
 		go func(publishers map[sfu.StreamType]sfu.Publisher) {
 			ctx := context.Background()
@@ -1291,6 +1299,7 @@ func (s *ClientSession) GetOrCreatePublisher(ctx context.Context, mcu sfu.SFU, s
 		}()
 
 		client := s.getClientUnlocked()
+		generation := s.sfuGeneration
 		s.mu.Unlock()
 		defer s.mu.Lock()
 
@@ -1330,6 +1339,21 @@ func (s *ClientSession) GetOrCreatePublisher(ctx context.Context, mcu sfu.SFU, s
 				pub.Close(closeCtx)
 			}(publisher)
 			return nil, ErrNotInRoom
+		} else if s.sfuGeneration != generation {
+			// The media of the session was released (e.g. it left the call) while
+			// the publisher was being created.
+			go func(pub sfu.Publisher) {
+				closeCtx := context.Background()
+				pub.Close(closeCtx)
+			}(publisher)
+			return nil, ErrMediaReleased
+		} else if _, err := s.checkOfferTypeLocked(streamType, data); err != nil {
+			// The permissions were changed while the publisher was being created.
+			go func(pub sfu.Publisher) {
+				closeCtx := context.Background()
+				pub.Close(closeCtx)
+			}(publisher)
+			return nil, err
 		}
 		if s.publishers == nil {
 			s.publishers = make(map[sfu.StreamType]sfu.Publisher)
@@ -1418,12 +1442,30 @@ func (s *ClientSession) GetOrCreateSubscriber(ctx context.Context, mcu sfu.SFU, 
 	subscriber, found := s.subscribers[sfu.GetStreamId(id, streamType)]
 	if !found {
 		client := s.getClientUnlocked()
+		room := s.GetRoom()
+		generation := s.sfuGeneration
 		s.mu.Unlock()
 		var err error
 		subscriber, err = mcu.NewSubscriber(ctx, s, id, streamType, client)
 		s.mu.Lock()
 		if err != nil {
 			return nil, err
+		}
+		if s.GetRoom() != room {
+			// The session left the room while the subscriber was being created.
+			go func(sub sfu.Subscriber) {
+				closeCtx := context.Background()
+				sub.Close(closeCtx)
+			}(subscriber)
+			return nil, ErrNotInRoom
+		} else if s.sfuGeneration != generation {
+			// The media of the session was released (e.g. it left the call) while
+			// the subscriber was being created.
+			go func(sub sfu.Subscriber) {
+				closeCtx := context.Background()
+				sub.Close(closeCtx)
+			}(subscriber)
+			return nil, ErrMediaReleased
 		}
 		if s.subscribers == nil {
 			s.subscribers = make(map[sfu.StreamId]sfu.Subscriber)
