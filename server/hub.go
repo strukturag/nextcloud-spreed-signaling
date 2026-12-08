@@ -2331,9 +2331,6 @@ func (h *Hub) processRoom(sess Session, message *api.ClientMessage) {
 
 	if room := h.GetRoomForBackend(roomId, session.Backend()); room != nil && room.HasSession(session) {
 		// Session already is in that room, no action needed.
-		if err := session.UpdateRoomSessionId(roomSessionId); err != nil {
-			h.logger.Printf("Error updating room session id for session %s: %s", session.PublicId(), err)
-		}
 		session.SendMessage(message.NewErrorServerMessage(
 			api.NewErrorDetail("already_joined", "Already joined this room.", &api.RoomErrorDetails{
 				Room: &api.RoomServerMessage{

@@ -3788,12 +3788,18 @@ func TestJoinRoomTwice(t *testing.T) {
 	// We will receive a "joined" event.
 	client.RunUntilJoined(ctx, hello.Hello)
 
+	session, ok := hub.GetSessionByPublicId(hello.Hello.SessionId).(*ClientSession)
+	require.True(ok, "session %s not found", hello.Hello.SessionId)
+	roomSessionId := session.RoomSessionId()
+	require.NotEmpty(roomSessionId)
+
+	roomSessionId2 := api.RoomSessionId(fmt.Sprintf("%s-%s-2", roomId, client.publicId))
 	msg := &api.ClientMessage{
 		Id:   "ABCD",
 		Type: "room",
 		Room: &api.RoomClientMessage{
 			RoomId:    roomId,
-			SessionId: api.RoomSessionId(fmt.Sprintf("%s-%s-2", roomId, client.publicId)),
+			SessionId: roomSessionId2,
 		},
 	}
 	require.NoError(client.WriteJSON(msg))
@@ -3813,6 +3819,15 @@ func TestJoinRoomTwice(t *testing.T) {
 			}
 		}
 	}
+
+	// The room session id of the first join is kept, the backend didn't register
+	// the room session id of the second join.
+	assert.Equal(roomSessionId, session.RoomSessionId())
+	if sid, err := hub.roomSessions.GetSessionId(roomSessionId); assert.NoError(err) {
+		assert.Equal(hello.Hello.SessionId, sid)
+	}
+	_, err := hub.roomSessions.GetSessionId(roomSessionId2)
+	assert.ErrorIs(err, ErrNoSuchRoomSession)
 }
 
 func TestExpectAnonymousJoinRoom(t *testing.T) {
