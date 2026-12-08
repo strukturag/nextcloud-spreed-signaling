@@ -132,8 +132,10 @@ type LookupSessionIdRequest struct {
 	RoomSessionId string                 `protobuf:"bytes,1,opt,name=roomSessionId,proto3" json:"roomSessionId,omitempty"`
 	// Optional: set if the session should be disconnected with a given reason.
 	DisconnectReason string `protobuf:"bytes,2,opt,name=disconnectReason,proto3" json:"disconnectReason,omitempty"`
-	unknownFields    protoimpl.UnknownFields
-	sizeCache        protoimpl.SizeCache
+	// The urls of the backend the room session id belongs to.
+	BackendUrls   []string `protobuf:"bytes,3,rep,name=backendUrls,proto3" json:"backendUrls,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
 }
 
 func (x *LookupSessionIdRequest) Reset() {
@@ -178,6 +180,13 @@ func (x *LookupSessionIdRequest) GetDisconnectReason() string {
 		return x.DisconnectReason
 	}
 	return ""
+}
+
+func (x *LookupSessionIdRequest) GetBackendUrls() []string {
+	if x != nil {
+		return x.BackendUrls
+	}
+	return nil
 }
 
 type LookupSessionIdReply struct {
@@ -658,10 +667,11 @@ const file_grpc_sessions_proto_rawDesc = "" +
 	"\x15LookupResumeIdRequest\x12\x1a\n" +
 	"\bresumeId\x18\x01 \x01(\tR\bresumeId\"3\n" +
 	"\x13LookupResumeIdReply\x12\x1c\n" +
-	"\tsessionId\x18\x01 \x01(\tR\tsessionId\"j\n" +
+	"\tsessionId\x18\x01 \x01(\tR\tsessionId\"\x8c\x01\n" +
 	"\x16LookupSessionIdRequest\x12$\n" +
 	"\rroomSessionId\x18\x01 \x01(\tR\rroomSessionId\x12*\n" +
-	"\x10disconnectReason\x18\x02 \x01(\tR\x10disconnectReason\"4\n" +
+	"\x10disconnectReason\x18\x02 \x01(\tR\x10disconnectReason\x12 \n" +
+	"\vbackendUrls\x18\x03 \x03(\tR\vbackendUrls\"4\n" +
 	"\x14LookupSessionIdReply\x12\x1c\n" +
 	"\tsessionId\x18\x01 \x01(\tR\tsessionId\"n\n" +
 	"\x16IsSessionInCallRequest\x12\x1c\n" +
