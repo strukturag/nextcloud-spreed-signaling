@@ -24,8 +24,14 @@ package pool
 import (
 	"bytes"
 	"encoding/json"
+	"errors"
 	"io"
 	"sync"
+)
+
+var (
+	// ErrBodyTooLarge is returned by "ReadAllLimit" if the data exceeds the limit.
+	ErrBodyTooLarge = errors.New("body too large") // +checklocksignore: Global readonly variable.
 )
 
 type BufferPool struct {
@@ -62,6 +68,23 @@ func (p *BufferPool) ReadAll(r io.Reader) (*bytes.Buffer, error) {
 	if _, err := io.CopyBuffer(b, r, buf.([]byte)); err != nil {
 		p.Put(b)
 		return nil, err
+	}
+
+	return b, nil
+}
+
+// ReadAllLimit reads all data from the given reader. ErrBodyTooLarge is
+// returned if more than "limit" bytes are available, the remaining data is
+// not read in this case.
+func (p *BufferPool) ReadAllLimit(r io.Reader, limit int64) (*bytes.Buffer, error) {
+	b, err := p.ReadAll(io.LimitReader(r, limit+1))
+	if err != nil {
+		return nil, err
+	}
+
+	if int64(b.Len()) > limit {
+		p.Put(b)
+		return nil, ErrBodyTooLarge
 	}
 
 	return b, nil

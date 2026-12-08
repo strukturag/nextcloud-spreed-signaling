@@ -810,3 +810,36 @@ func TestCheckCapabilityFeatureUnreachable(t *testing.T) {
 	assert.Error(err)
 	assert.False(found)
 }
+
+func TestCapabilitiesResponseTooLarge(t *testing.T) {
+	t.Parallel()
+	logger := logtest.NewLoggerForTest(t)
+	ctx := log.NewLoggerContext(t.Context(), logger)
+	assert := assert.New(t)
+	require := require.New(t)
+	pool, err := pool.NewHttpClientPool(1, false)
+	require.NoError(err)
+	capabilities, err := NewCapabilities("0.0", pool)
+	require.NoError(err)
+
+	r := mux.NewRouter()
+	r.HandleFunc("/ocs/v2.php/cloud/capabilities", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusOK)
+		// Flush headers without the body, so no Content-Length is sent.
+		w.(http.Flusher).Flush()
+		w.Write([]byte(strings.Repeat(" ", 4*maxBackendResponseSize))) // nolint
+	})
+	server := httptest.NewServer(r)
+	defer server.Close()
+
+	u, err := url.Parse(server.URL)
+	require.NoError(err)
+
+	ctx, cancel := context.WithTimeout(ctx, testTimeout)
+	defer cancel()
+
+	found, err := capabilities.CheckCapabilityFeature(ctx, u, "foo")
+	assert.ErrorIs(err, ErrNoCapabilities)
+	assert.False(found)
+}

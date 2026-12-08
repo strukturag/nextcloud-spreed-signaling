@@ -214,8 +214,11 @@ func (e *capabilitiesEntry) update(ctx context.Context, u *url.URL, now time.Tim
 		return e.errorIfMustRevalidate(ErrUnsupportedContentType)
 	}
 
-	body, err := e.c.buffers.ReadAll(response.Body)
-	if err != nil {
+	body, err := readResponseBody(&e.c.buffers, response)
+	if errors.Is(err, ErrResponseTooLarge) {
+		logger.Printf("Response body from %s is too large", url)
+		return e.errorIfMustRevalidate(err)
+	} else if err != nil {
 		logger.Printf("Could not read response body from %s: %s", url, err)
 		return e.errorIfMustRevalidate(err)
 	}
@@ -224,29 +227,29 @@ func (e *capabilitiesEntry) update(ctx context.Context, u *url.URL, now time.Tim
 
 	var ocs OcsResponse
 	if err := json.Unmarshal(body.Bytes(), &ocs); err != nil {
-		logger.Printf("Could not decode OCS response %s from %s: %s", body.String(), url, err)
+		logger.Printf("Could not decode OCS response %s from %s: %s", bodyForLog(body.Bytes()), url, err)
 		return e.errorIfMustRevalidate(err)
 	} else if ocs.Ocs == nil || len(ocs.Ocs.Data) == 0 {
-		logger.Printf("Incomplete OCS response %s from %s", body.String(), url)
+		logger.Printf("Incomplete OCS response %s from %s", bodyForLog(body.Bytes()), url)
 		return e.errorIfMustRevalidate(ErrIncompleteResponse)
 	}
 
 	var capaResponse CapabilitiesResponse
 	if err := json.Unmarshal(ocs.Ocs.Data, &capaResponse); err != nil {
-		logger.Printf("Could not decode OCS response body %s from %s: %s", string(ocs.Ocs.Data), url, err)
+		logger.Printf("Could not decode OCS response body %s from %s: %s", bodyForLog(ocs.Ocs.Data), url, err)
 		return e.errorIfMustRevalidate(err)
 	}
 
 	capaObj, found := capaResponse.Capabilities[AppNameSpreed]
 	if !found || len(capaObj) == 0 {
-		logger.Printf("No capabilities received for app spreed from %s: %+v", url, capaResponse)
+		logger.Printf("No capabilities received for app spreed from %s: %s", url, bodyForLog(ocs.Ocs.Data))
 		e.capabilities = nil
 		return false, nil
 	}
 
 	var capa api.StringMap
 	if err := json.Unmarshal(capaObj, &capa); err != nil {
-		logger.Printf("Unsupported capabilities received for app spreed from %s: %+v", url, capaResponse)
+		logger.Printf("Unsupported capabilities received for app spreed from %s: %s", url, bodyForLog(capaObj))
 		e.capabilities = nil
 		return false, nil
 	}
