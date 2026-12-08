@@ -1200,6 +1200,7 @@ type TestRemoteSubscriber struct {
 	t *testing.T
 
 	publisher *TestRemotePublisher
+	listener  sfu.Listener
 	closed    context.Context
 	closeFunc context.CancelFunc
 }
@@ -1223,6 +1224,7 @@ func (s *TestRemoteSubscriber) MaxBitrate() api.Bandwidth {
 func (s *TestRemoteSubscriber) Close(ctx context.Context) {
 	s.publisher.Close(ctx)
 	s.closeFunc()
+	s.listener.SubscriberClosed(s)
 }
 
 func (s *TestRemoteSubscriber) SendMessage(ctx context.Context, message *api.MessageClientMessage, data *api.MessageClientMessageData, callback func(error, api.StringMap)) {
@@ -1242,6 +1244,7 @@ func (m *RemoteSubscriberTestMCU) NewRemoteSubscriber(ctx context.Context, liste
 		t: m.t,
 
 		publisher: pub,
+		listener:  listener,
 		closed:    closeCtx,
 		closeFunc: closeFunc,
 	}
@@ -1344,6 +1347,109 @@ func TestProxyRemoteSubscriber(t *testing.T) {
 	}
 
 	assert.False(proxyServer.hasRemotePublishers())
+}
+
+func TestProxyRemoteSubscriberRemotePublisherDeleted(t *testing.T) {
+	t.Parallel()
+	assert := assert.New(t)
+	require := require.New(t)
+	proxyServer, key, server := newProxyServerForTest(t)
+
+	mcu := NewRemoteSubscriberTestMCU(t)
+	proxyServer.mcu = mcu
+	// Unused but must be set so remote subscribing works
+	proxyServer.remoteToken.Store(&remoteToken{
+		id:  "token",
+		key: key,
+	})
+	proxyServer.remoteHostname.Store(new("test-hostname"))
+
+	ctx, cancel := context.WithTimeout(context.Background(), testTimeout)
+	defer cancel()
+
+	client := NewProxyTestClient(ctx, t, server.URL)
+	defer client.CloseWithBye()
+
+	require.NoError(client.SendHello(key))
+
+	if hello, err := client.RunUntilHello(ctx); assert.NoError(err) {
+		assert.NotEmpty(hello.Hello.SessionId, "%+v", hello)
+	}
+
+	_, err := client.RunUntilLoad(ctx, 0)
+	assert.NoError(err)
+
+	publisherId := api.PublicSessionId("the-publisher-id")
+	claims := &proxy.TokenClaims{
+		RegisteredClaims: jwt.RegisteredClaims{
+			IssuedAt: jwt.NewNumericDate(time.Now().Add(-maxTokenAge / 2)),
+			Issuer:   TokenIdForTest,
+			Subject:  string(publisherId),
+		},
+	}
+	token := jwt.NewWithClaims(jwt.SigningMethodRS256, claims)
+	tokenString, err := token.SignedString(key)
+	require.NoError(err)
+
+	require.NoError(client.WriteJSON(&proxy.ClientMessage{
+		Id:   "2345",
+		Type: "command",
+		Command: &proxy.CommandClientMessage{
+			Type:        "create-subscriber",
+			StreamType:  sfu.StreamTypeVideo,
+			PublisherId: publisherId,
+			RemoteUrl:   "https://remote-hostname",
+			RemoteToken: tokenString,
+		},
+	}))
+
+	var clientId string
+	if message, err := client.RunUntilMessage(ctx); assert.NoError(err) {
+		assert.Equal("2345", message.Id)
+		if err := checkMessageType(message, "command"); assert.NoError(err) {
+			require.NotEmpty(message.Command.Id)
+			clientId = message.Command.Id
+		}
+	}
+
+	require.NotNil(mcu.subscriber)
+	assert.True(proxyServer.HasClients())
+
+	// The remote publisher was closed.
+	proxyServer.RemotePublisherDeleted(mcu.subscriber.Publisher())
+
+	if message, err := client.RunUntilMessage(ctx); assert.NoError(err) {
+		if err := checkMessageType(message, "event"); assert.NoError(err) {
+			assert.Equal("subscriber-closed", message.Event.Type)
+			assert.Equal(clientId, message.Event.ClientId)
+		}
+	}
+
+	select {
+	case <-mcu.subscriber.closed.Done():
+	case <-ctx.Done():
+		assert.Fail("subscriber was not closed")
+	}
+
+	assert.Nil(proxyServer.GetClient(clientId))
+	assert.False(proxyServer.HasClients())
+
+	// The subscriber is no longer known.
+	require.NoError(client.WriteJSON(&proxy.ClientMessage{
+		Id:   "3456",
+		Type: "command",
+		Command: &proxy.CommandClientMessage{
+			Type:     "delete-subscriber",
+			ClientId: clientId,
+		},
+	}))
+
+	if message, err := client.RunUntilMessage(ctx); assert.NoError(err) {
+		assert.Equal("3456", message.Id)
+		if err := checkMessageType(message, "error"); assert.NoError(err) {
+			assert.Equal(UnknownClient.Code, message.Error.Code)
+		}
+	}
 }
 
 type existingRemotePublisherController struct {
