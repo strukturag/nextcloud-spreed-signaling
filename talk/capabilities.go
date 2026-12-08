@@ -80,7 +80,8 @@ const (
 )
 
 var (
-	ErrUnexpectedHttpStatus = errors.New("unexpected_http_status") // +checklocksignore: Global readonly variable.
+	ErrUnexpectedHttpStatus = errors.New("unexpected_http_status")    // +checklocksignore: Global readonly variable.
+	ErrNoCapabilities       = errors.New("no capabilities available") // +checklocksignore: Global readonly variable.
 )
 
 type capabilitiesEntry struct {
@@ -433,30 +434,48 @@ func (c *Capabilities) loadCapabilities(ctx context.Context, u *url.URL) (api.St
 }
 
 func (c *Capabilities) HasCapabilityFeature(ctx context.Context, u *url.URL, feature string) bool {
-	logger := log.LoggerFromContext(ctx)
+	found, err := c.CheckCapabilityFeature(ctx, u, feature)
+	if err != nil {
+		if !errors.Is(err, ErrNoCapabilities) {
+			logger := log.LoggerFromContext(ctx)
+			logger.Printf("Could not get capabilities for %s: %s", u, err)
+		}
+		return false
+	}
+
+	return found
+}
+
+// CheckCapabilityFeature returns whether the backend at the given url supports
+// the given feature. Unlike "HasCapabilityFeature", an error is returned if the
+// capabilities could not be loaded (or are not available), so callers can
+// distinguish between a missing feature and unknown capabilities.
+func (c *Capabilities) CheckCapabilityFeature(ctx context.Context, u *url.URL, feature string) (bool, error) {
 	caps, _, err := c.loadCapabilities(ctx, u)
 	if err != nil {
-		logger.Printf("Could not get capabilities for %s: %s", u, err)
-		return false
+		return false, err
+	} else if caps == nil {
+		return false, ErrNoCapabilities
 	}
 
 	featuresInterface := caps["features"]
 	if featuresInterface == nil {
-		return false
+		return false, nil
 	}
 
 	features, ok := featuresInterface.([]any)
 	if !ok {
+		logger := log.LoggerFromContext(ctx)
 		logger.Printf("Invalid features list received for %s: %+v", u, featuresInterface)
-		return false
+		return false, nil
 	}
 
 	for _, entry := range features {
 		if entry == feature {
-			return true
+			return true, nil
 		}
 	}
-	return false
+	return false, nil
 }
 
 func (c *Capabilities) getConfigGroup(ctx context.Context, u *url.URL, group string) (api.StringMap, bool, bool) {

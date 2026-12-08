@@ -2139,7 +2139,14 @@ func cleanFederationUrlPath(p string) string {
 }
 
 func (h *Hub) processFederationSignalingAuth(ctx context.Context, session Session, federation *api.RoomFederationMessage) error {
-	if !h.backend.HasCapabilityFeature(ctx, session.ParsedBackendUrl(), talk.FeatureFederationSignalingAuth) {
+	required, err := h.backend.CheckCapabilityFeature(ctx, session.ParsedBackendUrl(), talk.FeatureFederationSignalingAuth)
+	if err != nil {
+		// Don't connect to arbitrary urls if it can't be checked whether the
+		// backend requires signaling auth for federation.
+		h.logger.Printf("Could not check if federation signaling auth is required for %s: %s", session.ParsedBackendUrl(), err)
+		return api.NewError("federation_unavailable", "Could not check federation signaling auth requirements.")
+	} else if !required {
+		// Older Talk versions don't provide signaling auth for federation.
 		return nil
 	}
 
@@ -2249,26 +2256,25 @@ func (h *Hub) processRoom(sess Session, message *api.ClientMessage) {
 				return
 			}
 
+			// Only return the type of error to the client, the actual message could
+			// be used to probe internal networks (e.g. "connection refused" vs.
+			// "i/o timeout"). The full error is logged below.
 			var details any
-			if ce, ok := internal.AsErrorType[*tls.CertificateVerificationError](err); ok {
+			if _, ok := internal.AsErrorType[*tls.CertificateVerificationError](err); ok {
 				details = map[string]string{
-					"code":    "certificate_verification_error",
-					"message": ce.Error(),
+					"code": "certificate_verification_error",
 				}
-			} else if ne, ok := internal.AsErrorType[net.Error](err); ok {
+			} else if _, ok := internal.AsErrorType[net.Error](err); ok {
 				details = map[string]string{
-					"code":    "network_error",
-					"message": ne.Error(),
+					"code": "network_error",
 				}
 			} else if errors.Is(err, websocket.ErrBadHandshake) {
 				details = map[string]string{
-					"code":    "network_error",
-					"message": err.Error(),
+					"code": "network_error",
 				}
-			} else if we, ok := internal.AsErrorType[websocket.HandshakeError](err); ok {
+			} else if _, ok := internal.AsErrorType[websocket.HandshakeError](err); ok {
 				details = map[string]string{
-					"code":    "network_error",
-					"message": we.Error(),
+					"code": "network_error",
 				}
 			}
 

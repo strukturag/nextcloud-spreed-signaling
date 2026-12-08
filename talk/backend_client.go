@@ -149,6 +149,10 @@ func (b *BackendClient) HasCapabilityFeature(ctx context.Context, u *url.URL, fe
 	return b.capabilities.HasCapabilityFeature(ctx, u, feature)
 }
 
+func (b *BackendClient) CheckCapabilityFeature(ctx context.Context, u *url.URL, feature string) (bool, error) {
+	return b.capabilities.CheckCapabilityFeature(ctx, u, feature)
+}
+
 func (b *BackendClient) GetStringConfig(ctx context.Context, u *url.URL, group, key string) (string, bool, bool) {
 	return b.capabilities.GetStringConfig(ctx, u, group, key)
 }

@@ -752,6 +752,7 @@ func registerBackendHandler(t *testing.T, router *mux.Router) {
 
 var (
 	skipV2Capabilities test.Storage[bool]
+	failCapabilities   test.Storage[bool]
 )
 
 func registerBackendHandlerUrl(t *testing.T, router *mux.Router, url string) {
@@ -779,6 +780,11 @@ func registerBackendHandlerUrl(t *testing.T, router *mux.Router, url string) {
 	}
 
 	handleCapabilitiesFunc := func(w http.ResponseWriter, r *http.Request) {
+		if fail, _ := failCapabilities.Get(t); fail {
+			w.WriteHeader(http.StatusServiceUnavailable)
+			return
+		}
+
 		features := []string{
 			"foo",
 			"bar",

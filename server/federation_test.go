@@ -32,6 +32,7 @@ import (
 	"net/http/httptest"
 	"net/url"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -2779,4 +2780,97 @@ func Test_FederationMaxPendingMessages(t *testing.T) {
 	}
 	assert.True(fed.closer.IsClosed())
 	assert.ErrorIs(fed.SendMessage(message), ErrNotConnected)
+}
+
+func Test_FederationCapabilitiesUnavailable(t *testing.T) {
+	t.Parallel()
+	assert := assert.New(t)
+	require := require.New(t)
+
+	failCapabilities.Set(t, true)
+	hub, _, _, server := CreateHubForTest(t)
+
+	var remoteRequests atomic.Int32
+	remote := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		remoteRequests.Add(1)
+		w.WriteHeader(http.StatusNotFound)
+	}))
+	defer remote.Close()
+
+	ctx, cancel := context.WithTimeout(context.Background(), testTimeout)
+	defer cancel()
+
+	client, hello := NewTestClientWithHello(ctx, t, server, hub, testDefaultUserId)
+
+	msg := &api.ClientMessage{
+		Id:   "join-room-fed",
+		Type: "room",
+		Room: &api.RoomClientMessage{
+			RoomId:    "test-room@federated",
+			SessionId: api.RoomSessionId(fmt.Sprintf("test-room@federated-%s", hello.Hello.SessionId)),
+			Federation: &api.RoomFederationMessage{
+				SignalingUrl: remote.URL,
+				NextcloudUrl: remote.URL,
+				RoomId:       "test-room",
+				Token:        "the-token",
+			},
+		},
+	}
+	require.NoError(client.WriteJSON(msg))
+
+	// The federation signaling auth requirement can't be checked, so no
+	// connection to the remote server must be made.
+	if err, ok := client.RunUntilError(ctx, "federation_unavailable"); ok {
+		assert.NotEmpty(err.Message)
+	}
+
+	session, ok := hub.GetSessionByPublicId(hello.Hello.SessionId).(*ClientSession)
+	require.True(ok)
+	assert.Nil(session.GetFederationClient())
+	assert.EqualValues(0, remoteRequests.Load())
+}
+
+func Test_FederationNetworkErrorDetails(t *testing.T) {
+	t.Parallel()
+	assert := assert.New(t)
+	require := require.New(t)
+
+	hub, _, _, server := CreateHubForTest(t)
+
+	// Get the url of a server that is no longer running.
+	remote := httptest.NewServer(http.NotFoundHandler())
+	remoteUrl := remote.URL
+	remote.Close()
+
+	ctx, cancel := context.WithTimeout(context.Background(), testTimeout)
+	defer cancel()
+
+	client, hello := NewTestClientWithHello(ctx, t, server, hub, testDefaultUserId)
+
+	msg := &api.ClientMessage{
+		Id:   "join-room-fed",
+		Type: "room",
+		Room: &api.RoomClientMessage{
+			RoomId:    "test-room@federated",
+			SessionId: api.RoomSessionId(fmt.Sprintf("test-room@federated-%s", hello.Hello.SessionId)),
+			Federation: &api.RoomFederationMessage{
+				SignalingUrl: remoteUrl,
+				NextcloudUrl: remoteUrl,
+				RoomId:       "test-room",
+				Token:        "the-token",
+			},
+		},
+	}
+	require.NoError(client.WriteJSON(msg))
+
+	if err, ok := client.RunUntilError(ctx, "federation_error"); ok {
+		var details map[string]string
+		if assert.NoError(json.Unmarshal(err.Details, &details), "invalid details %s", string(err.Details)) {
+			// Only the type of error must be returned, the actual error message
+			// could be used to probe internal networks.
+			assert.Equal(map[string]string{
+				"code": "network_error",
+			}, details)
+		}
+	}
 }
