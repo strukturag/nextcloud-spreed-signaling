@@ -87,11 +87,9 @@ func TestServer(t *testing.T) {
 		assert.ErrorIs(err, grpc.ErrNoSuchResumeId)
 		assert.Nil(reply)
 
-		id, err := client.LookupSessionId(t.Context(), "session-id", "")
-		if s, ok := status.FromError(err); assert.True(ok) {
-			assert.Equal(codes.Unknown, s.Code())
-			assert.Equal("not implemented", s.Message())
-		}
+		// The mock hub has no backends, so room session ids can't be found.
+		id, err := client.LookupSessionId(t.Context(), "session-id", nil, "")
+		assert.ErrorIs(err, grpc.ErrNoSuchRoomSession)
 		assert.Empty(id)
 
 		if incall, err := client.IsSessionInCall(t.Context(), "session-id", "room-id", ""); assert.NoError(err) {

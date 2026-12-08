@@ -38,6 +38,7 @@ import (
 
 type DummySession struct {
 	publicId api.PublicSessionId
+	backend  *talk.Backend
 }
 
 func (s *DummySession) Context() context.Context {
@@ -73,7 +74,7 @@ func (s *DummySession) ParsedUserData() (api.StringMap, error) {
 }
 
 func (s *DummySession) Backend() *talk.Backend {
-	return nil
+	return s.backend
 }
 
 func (s *DummySession) BackendUrl() string {
@@ -129,7 +130,7 @@ func checkSession(t *testing.T, sessions RoomSessions, sessionId api.PublicSessi
 		publicId: sessionId,
 	}
 	require.NoError(t, sessions.SetRoomSession(session, roomSessionId))
-	if sid, err := sessions.GetSessionId(roomSessionId); assert.NoError(t, err) {
+	if sid, err := sessions.GetSessionId(nil, roomSessionId); assert.NoError(t, err) {
 		assert.Equal(t, sessionId, sid)
 	}
 	return session
@@ -137,7 +138,7 @@ func checkSession(t *testing.T, sessions RoomSessions, sessionId api.PublicSessi
 
 func testRoomSessions(t *testing.T, sessions RoomSessions) {
 	assert := assert.New(t)
-	if sid, err := sessions.GetSessionId("unknown"); err == nil {
+	if sid, err := sessions.GetSessionId(nil, "unknown"); err == nil {
 		assert.Fail("Expected error about invalid room session", "got session id %s", sid)
 	} else {
 		assert.ErrorIs(err, ErrNoSuchRoomSession)
@@ -146,35 +147,35 @@ func testRoomSessions(t *testing.T, sessions RoomSessions) {
 	s1 := checkSession(t, sessions, "session1", "room1")
 	s2 := checkSession(t, sessions, "session2", "room2")
 
-	if sid, err := sessions.GetSessionId("room1"); assert.NoError(err) {
+	if sid, err := sessions.GetSessionId(nil, "room1"); assert.NoError(err) {
 		assert.Equal(s1.PublicId(), sid)
 	}
 
 	sessions.DeleteRoomSession(s1)
-	if sid, err := sessions.GetSessionId("room1"); err == nil {
+	if sid, err := sessions.GetSessionId(nil, "room1"); err == nil {
 		assert.Fail("Expected error about invalid room session", "got session id %s", sid)
 	} else {
 		assert.ErrorIs(err, ErrNoSuchRoomSession)
 	}
-	if sid, err := sessions.GetSessionId("room2"); assert.NoError(err) {
+	if sid, err := sessions.GetSessionId(nil, "room2"); assert.NoError(err) {
 		assert.Equal(s2.PublicId(), sid)
 	}
 
 	assert.NoError(sessions.SetRoomSession(s1, "room-session"))
 	assert.NoError(sessions.SetRoomSession(s2, "room-session"))
 	sessions.DeleteRoomSession(s1)
-	if sid, err := sessions.GetSessionId("room-session"); assert.NoError(err) {
+	if sid, err := sessions.GetSessionId(nil, "room-session"); assert.NoError(err) {
 		assert.Equal(s2.PublicId(), sid)
 	}
 
 	assert.NoError(sessions.SetRoomSession(s2, "room-session2"))
-	if sid, err := sessions.GetSessionId("room-session"); err == nil {
+	if sid, err := sessions.GetSessionId(nil, "room-session"); err == nil {
 		assert.Fail("Expected error about invalid room session", "got session id %s", sid)
 	} else {
 		assert.ErrorIs(err, ErrNoSuchRoomSession)
 	}
 
-	if sid, err := sessions.GetSessionId("room-session2"); assert.NoError(err) {
+	if sid, err := sessions.GetSessionId(nil, "room-session2"); assert.NoError(err) {
 		assert.Equal(s2.PublicId(), sid)
 	}
 }

@@ -446,7 +446,7 @@ func (b *BackendServer) sendRoomDisinvite(roomid string, backend *talk.Backend, 
 	defer cancel()
 	var wg sync.WaitGroup
 	for _, sessionid := range sessionids {
-		b.asyncLookupByRoomSessionId(ctx, sessionid, &wg, func(sid api.PublicSessionId) {
+		b.asyncLookupByRoomSessionId(ctx, backend, sessionid, &wg, func(sid api.PublicSessionId) {
 			if sid == "" {
 				return
 			}
@@ -479,7 +479,7 @@ func (b *BackendServer) sendRoomUpdate(roomid string, backend *talk.Backend, pro
 	}
 }
 
-func (b *BackendServer) lookupByRoomSessionId(ctx context.Context, roomSessionId api.RoomSessionId) (api.PublicSessionId, error) {
+func (b *BackendServer) lookupByRoomSessionId(ctx context.Context, backend *talk.Backend, roomSessionId api.RoomSessionId) (api.PublicSessionId, error) {
 	if roomSessionId == sessionIdNotInMeeting {
 		b.logger.Printf("Trying to lookup empty room session id: %s", roomSessionId)
 		return "", nil
@@ -489,7 +489,7 @@ func (b *BackendServer) lookupByRoomSessionId(ctx context.Context, roomSessionId
 		// Lookups wait for sessions that are still joining, so sessions that are
 		// not found don't exist. Retry if a server failed while looking up the
 		// session, it might be registered on a different server in the meantime.
-		sid, err := b.roomSessions.LookupSessionId(ctx, roomSessionId, "")
+		sid, err := b.roomSessions.LookupSessionId(ctx, backend, roomSessionId, "")
 		switch {
 		case err == nil:
 			return sid, nil
@@ -510,7 +510,7 @@ func (b *BackendServer) lookupByRoomSessionId(ctx context.Context, roomSessionId
 // fixupUserSessions converts the Nextcloud session ids of the users to signaling
 // session ids, users without a signaling session are removed. Returns "false"
 // if a session id could not be looked up (e.g. because of a timeout).
-func (b *BackendServer) fixupUserSessions(ctx context.Context, users api.UserDataList) (api.UserDataList, bool) {
+func (b *BackendServer) fixupUserSessions(ctx context.Context, backend *talk.Backend, users api.UserDataList) (api.UserDataList, bool) {
 	if len(users) == 0 {
 		return users, true
 	}
@@ -532,7 +532,7 @@ func (b *BackendServer) fixupUserSessions(ctx context.Context, users api.UserDat
 		}
 
 		wg.Go(func() {
-			sessionId, err := b.lookupByRoomSessionId(ctx, api.RoomSessionId(roomSessionId))
+			sessionId, err := b.lookupByRoomSessionId(ctx, backend, api.RoomSessionId(roomSessionId))
 			if err != nil {
 				b.logger.Printf("Could not lookup by room session %s: %s", roomSessionId, err)
 				failed.Store(true)
@@ -557,12 +557,12 @@ func (b *BackendServer) fixupUserSessions(ctx context.Context, users api.UserDat
 // of users (sent by older versions of Talk). Returns nil if a session id could
 // not be looked up, as the list would be incomplete and remove users that are
 // still in the room. The request will then only update the changed users.
-func (b *BackendServer) fixupAllUserSessions(ctx context.Context, users api.UserDataList) api.UserDataList {
+func (b *BackendServer) fixupAllUserSessions(ctx context.Context, backend *talk.Backend, users api.UserDataList) api.UserDataList {
 	if users == nil {
 		return nil
 	}
 
-	result, ok := b.fixupUserSessions(ctx, users)
+	result, ok := b.fixupUserSessions(ctx, backend, users)
 	if !ok {
 		b.logger.Printf("Could not lookup all sessions of complete list of users, ignoring list")
 		return nil
@@ -573,13 +573,13 @@ func (b *BackendServer) fixupAllUserSessions(ctx context.Context, users api.User
 
 // fixupChangedAndAllUserSessions converts the Nextcloud session ids of the
 // changed users and of the complete list of users (if present) in parallel.
-func (b *BackendServer) fixupChangedAndAllUserSessions(ctx context.Context, changed api.UserDataList, users api.UserDataList) (api.UserDataList, api.UserDataList) {
+func (b *BackendServer) fixupChangedAndAllUserSessions(ctx context.Context, backend *talk.Backend, changed api.UserDataList, users api.UserDataList) (api.UserDataList, api.UserDataList) {
 	var wg sync.WaitGroup
 	wg.Go(func() {
-		changed, _ = b.fixupUserSessions(ctx, changed)
+		changed, _ = b.fixupUserSessions(ctx, backend, changed)
 	})
 	wg.Go(func() {
-		users = b.fixupAllUserSessions(ctx, users)
+		users = b.fixupAllUserSessions(ctx, backend, users)
 	})
 	wg.Wait()
 	return changed, users
@@ -593,8 +593,8 @@ func (b *BackendServer) sendRoomIncall(roomid string, backend *talk.Backend, req
 	defer cancel()
 
 	// Convert (Nextcloud) session ids to signaling session ids.
-	request.InCall.Changed, request.InCall.Users = b.fixupChangedAndAllUserSessions(ctx, request.InCall.Changed, request.InCall.Users) // nolint
-	if !request.InCall.All && len(request.InCall.Changed) == 0 && request.InCall.Users == nil {                                        // nolint
+	request.InCall.Changed, request.InCall.Users = b.fixupChangedAndAllUserSessions(ctx, backend, request.InCall.Changed, request.InCall.Users) // nolint
+	if !request.InCall.All && len(request.InCall.Changed) == 0 && request.InCall.Users == nil {                                                 // nolint
 		return nil
 	}
 
@@ -612,8 +612,8 @@ func (b *BackendServer) sendRoomParticipantsUpdate(ctx context.Context, roomid s
 	ctx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 
-	request.Participants.Changed, request.Participants.Users = b.fixupChangedAndAllUserSessions(ctx, request.Participants.Changed, request.Participants.Users) // nolint
-	if len(request.Participants.Changed) == 0 && request.Participants.Users == nil {                                                                           // nolint
+	request.Participants.Changed, request.Participants.Users = b.fixupChangedAndAllUserSessions(ctx, backend, request.Participants.Changed, request.Participants.Users) // nolint
+	if len(request.Participants.Changed) == 0 && request.Participants.Users == nil {                                                                                    // nolint
 		return nil
 	}
 
@@ -673,13 +673,13 @@ func (b *BackendServer) sendRoomMessage(roomid string, backend *talk.Backend, re
 	return b.events.PublishBackendRoomMessage(roomid, backend, message)
 }
 
-func (b *BackendServer) asyncLookupByRoomSessionId(ctx context.Context, roomSessionId api.RoomSessionId, wg *sync.WaitGroup, callback func(sessionId api.PublicSessionId)) {
+func (b *BackendServer) asyncLookupByRoomSessionId(ctx context.Context, backend *talk.Backend, roomSessionId api.RoomSessionId, wg *sync.WaitGroup, callback func(sessionId api.PublicSessionId)) {
 	if roomSessionId == sessionIdNotInMeeting {
 		return
 	}
 
 	wg.Go(func() {
-		if sessionId, err := b.lookupByRoomSessionId(ctx, roomSessionId); err != nil {
+		if sessionId, err := b.lookupByRoomSessionId(ctx, backend, roomSessionId); err != nil {
 			b.logger.Printf("Could not lookup by room session %s: %s", roomSessionId, err)
 			callback("")
 		} else {
@@ -711,7 +711,7 @@ func (b *BackendServer) sendRoomSwitchTo(ctx context.Context, roomid string, bac
 
 			var internalSessionsList talk.BackendRoomSwitchToPublicSessionsList
 			for _, roomSessionId := range sessionsList {
-				b.asyncLookupByRoomSessionId(ctx, roomSessionId, &wg, func(sessionId api.PublicSessionId) {
+				b.asyncLookupByRoomSessionId(ctx, backend, roomSessionId, &wg, func(sessionId api.PublicSessionId) {
 					if sessionId == "" {
 						return
 					}
@@ -743,7 +743,7 @@ func (b *BackendServer) sendRoomSwitchTo(ctx context.Context, roomid string, bac
 
 			internalSessionsMap := make(talk.BackendRoomSwitchToPublicSessionsMap)
 			for roomSessionId, details := range sessionsMap {
-				b.asyncLookupByRoomSessionId(ctx, roomSessionId, &wg, func(sessionId api.PublicSessionId) {
+				b.asyncLookupByRoomSessionId(ctx, backend, roomSessionId, &wg, func(sessionId api.PublicSessionId) {
 					if sessionId == "" {
 						return
 					}

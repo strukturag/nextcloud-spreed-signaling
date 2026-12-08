@@ -51,7 +51,7 @@ type ServerHub interface {
 	// GetSessionIdByRoomSessionId returns the session id for a room session id.
 	// If "wait" is true, joins of the room session id that are still in progress
 	// are waited for.
-	GetSessionIdByRoomSessionId(ctx context.Context, roomSessionId api.RoomSessionId, wait bool) (api.PublicSessionId, error)
+	GetSessionIdByRoomSessionId(ctx context.Context, backend *talk.Backend, roomSessionId api.RoomSessionId, wait bool) (api.PublicSessionId, error)
 	IsSessionIdInCall(sessionId api.PublicSessionId, roomId string, backendUrl string) (bool, bool)
 
 	DisconnectSessionByRoomSessionId(sessionId api.PublicSessionId, roomSessionId api.RoomSessionId, reason string)
@@ -169,7 +169,12 @@ func (s *Server) LookupSessionId(ctx context.Context, request *LookupSessionIdRe
 	// Lookups to disconnect previous sessions must not wait for joins in progress,
 	// they are performed while a session with the same room session id joins.
 	wait := request.DisconnectReason == ""
-	sid, err := s.hub.GetSessionIdByRoomSessionId(ctx, api.RoomSessionId(request.RoomSessionId), wait)
+	backend, err := s.getBackendFromUrls(request.BackendUrls)
+	if err != nil {
+		return nil, err
+	}
+
+	sid, err := s.hub.GetSessionIdByRoomSessionId(ctx, backend, api.RoomSessionId(request.RoomSessionId), wait)
 	if errors.Is(err, ErrNoSuchRoomSession) {
 		return nil, status.Error(codes.NotFound, "no such room session id")
 	} else if err != nil {
@@ -182,6 +187,31 @@ func (s *Server) LookupSessionId(ctx context.Context, request *LookupSessionIdRe
 	return &LookupSessionIdReply{
 		SessionId: string(sid),
 	}, nil
+}
+
+// getBackendFromUrls returns the backend of the first known url. The compat
+// backend is returned if no urls are given.
+func (s *Server) getBackendFromUrls(backendUrls []string) (*talk.Backend, error) {
+	if len(backendUrls) == 0 {
+		if backend := s.hub.GetBackend(nil); backend != nil {
+			return backend, nil
+		}
+
+		return nil, status.Error(codes.NotFound, "no such backend")
+	}
+
+	for _, bu := range backendUrls {
+		parsed, err := url.Parse(bu)
+		if err != nil {
+			return nil, status.Error(codes.InvalidArgument, "invalid url")
+		}
+
+		if backend := s.hub.GetBackend(parsed); backend != nil {
+			return backend, nil
+		}
+	}
+
+	return nil, status.Error(codes.NotFound, "no such backend")
 }
 
 func (s *Server) IsSessionInCall(ctx context.Context, request *IsSessionInCallRequest) (*IsSessionInCallReply, error) {

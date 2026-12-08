@@ -26,28 +26,34 @@ import (
 
 	"github.com/strukturag/nextcloud-spreed-signaling/v2/api"
 	"github.com/strukturag/nextcloud-spreed-signaling/v2/grpc"
+	"github.com/strukturag/nextcloud-spreed-signaling/v2/talk"
 )
 
 var (
 	ErrNoSuchRoomSession = grpc.ErrNoSuchRoomSession
 )
 
+// RoomSessions maps room session ids (i.e. the session ids of Nextcloud) to
+// signaling session ids. Room session ids are only unique for a backend, so all
+// lookups are scoped to the backend of the session that registered it.
 type RoomSessions interface {
+	// SetRoomSession registers the room session id for the session in the
+	// backend of the session.
 	SetRoomSession(session Session, roomSessionId api.RoomSessionId) error
 	DeleteRoomSession(session Session)
 
 	// StartJoin marks the room session id as currently joining a room. The
 	// returned function must be called once the join has finished (or failed).
-	StartJoin(roomSessionId api.RoomSessionId) func()
+	StartJoin(backend *talk.Backend, roomSessionId api.RoomSessionId) func()
 
-	GetSessionId(roomSessionId api.RoomSessionId) (api.PublicSessionId, error)
+	GetSessionId(backend *talk.Backend, roomSessionId api.RoomSessionId) (api.PublicSessionId, error)
 	// WaitForSessionId returns the session id for the room session id, waiting
 	// for a join of the room session id that is still in progress.
-	WaitForSessionId(ctx context.Context, roomSessionId api.RoomSessionId) (api.PublicSessionId, error)
+	WaitForSessionId(ctx context.Context, backend *talk.Backend, roomSessionId api.RoomSessionId) (api.PublicSessionId, error)
 	// LookupSessionId returns the session id for the room session id from this
 	// or other servers. Lookups without a disconnect reason wait for joins of
 	// the room session id that are still in progress. Lookups with a disconnect
 	// reason never wait, they are performed while a session joins to disconnect
 	// previous sessions with the same room session id.
-	LookupSessionId(ctx context.Context, roomSessionId api.RoomSessionId, disconnectReason string) (api.PublicSessionId, error)
+	LookupSessionId(ctx context.Context, backend *talk.Backend, roomSessionId api.RoomSessionId, disconnectReason string) (api.PublicSessionId, error)
 }

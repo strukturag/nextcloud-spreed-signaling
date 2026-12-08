@@ -45,6 +45,8 @@ message LookupSessionIdRequest {
   string roomSessionId = 1;
   // Optional: set if the session should be disconnected with a given reason.
   string disconnectReason = 2;
+  // The urls of the backend the room session id belongs to.
+  repeated string backendUrls = 3;
 }
 
 message LookupSessionIdReply {

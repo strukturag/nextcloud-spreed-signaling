@@ -1273,7 +1273,7 @@ func TestBackendServer_ParticipantsUpdateTimeout(t *testing.T) {
 
 	// The lookup of a session that is joining waits until the join has finished,
 	// simulate a join that doesn't finish before the request times out.
-	finishJoin := hub.roomSessions.StartJoin("joining-room-session-id")
+	finishJoin := hub.roomSessions.StartJoin(hub.GetSessionByPublicId(hello1.Hello.SessionId).Backend(), "joining-room-session-id")
 	defer finishJoin()
 
 	var wg sync.WaitGroup
@@ -1484,12 +1484,12 @@ type failingRoomSessions struct {
 	failing api.RoomSessionId
 }
 
-func (r *failingRoomSessions) LookupSessionId(ctx context.Context, roomSessionId api.RoomSessionId, disconnectReason string) (api.PublicSessionId, error) {
+func (r *failingRoomSessions) LookupSessionId(ctx context.Context, backend *talk.Backend, roomSessionId api.RoomSessionId, disconnectReason string) (api.PublicSessionId, error) {
 	if roomSessionId == r.failing {
 		return "", errors.New("lookup failed")
 	}
 
-	return r.RoomSessions.LookupSessionId(ctx, roomSessionId, disconnectReason)
+	return r.RoomSessions.LookupSessionId(ctx, backend, roomSessionId, disconnectReason)
 }
 
 // flakyRoomSessions fails a number of lookups before looking up the session.
@@ -1500,13 +1500,13 @@ type flakyRoomSessions struct {
 	calls    atomic.Int32
 }
 
-func (r *flakyRoomSessions) LookupSessionId(ctx context.Context, roomSessionId api.RoomSessionId, disconnectReason string) (api.PublicSessionId, error) {
+func (r *flakyRoomSessions) LookupSessionId(ctx context.Context, backend *talk.Backend, roomSessionId api.RoomSessionId, disconnectReason string) (api.PublicSessionId, error) {
 	r.calls.Add(1)
 	if r.failures.Add(-1) >= 0 {
 		return "", errors.New("lookup failed")
 	}
 
-	return r.RoomSessions.LookupSessionId(ctx, roomSessionId, disconnectReason)
+	return r.RoomSessions.LookupSessionId(ctx, backend, roomSessionId, disconnectReason)
 }
 
 func TestBackendServer_LookupRetriesFailures(t *testing.T) {
@@ -1526,6 +1526,9 @@ func TestBackendServer_LookupRetriesFailures(t *testing.T) {
 	MustSucceed2(t, client.JoinRoom, ctx, roomId)
 	client.RunUntilJoined(ctx, hello.Hello)
 	roomSessionId := api.RoomSessionId(fmt.Sprintf("%s-%s", roomId, hello.Hello.SessionId))
+	session := hub.GetSessionByPublicId(hello.Hello.SessionId)
+	require.NotNil(t, session)
+	backend := session.Backend()
 
 	roomSessions := &flakyRoomSessions{
 		RoomSessions: b.roomSessions,
@@ -1534,7 +1537,7 @@ func TestBackendServer_LookupRetriesFailures(t *testing.T) {
 
 	// Failed lookups are retried.
 	roomSessions.failures.Store(roomSessionLookupMaxRetries)
-	sid, err := b.lookupByRoomSessionId(ctx, roomSessionId)
+	sid, err := b.lookupByRoomSessionId(ctx, backend, roomSessionId)
 	if assert.NoError(err) {
 		assert.Equal(hello.Hello.SessionId, sid)
 	}
@@ -1543,13 +1546,13 @@ func TestBackendServer_LookupRetriesFailures(t *testing.T) {
 	// The error is returned if the lookup still fails after all retries.
 	roomSessions.calls.Store(0)
 	roomSessions.failures.Store(roomSessionLookupMaxRetries + 1)
-	_, err = b.lookupByRoomSessionId(ctx, roomSessionId)
+	_, err = b.lookupByRoomSessionId(ctx, backend, roomSessionId)
 	assert.Error(err)
 	assert.EqualValues(roomSessionLookupMaxRetries+1, roomSessions.calls.Load())
 
 	// Unknown sessions are not found.
 	roomSessions.failures.Store(0)
-	sid, err = b.lookupByRoomSessionId(ctx, "unknown-room-session-id")
+	sid, err = b.lookupByRoomSessionId(ctx, backend, "unknown-room-session-id")
 	if assert.NoError(err) {
 		assert.Empty(sid)
 	}
@@ -2653,9 +2656,9 @@ type countingRoomSessions struct {
 	calls atomic.Int32
 }
 
-func (r *countingRoomSessions) LookupSessionId(ctx context.Context, roomSessionId api.RoomSessionId, disconnectReason string) (api.PublicSessionId, error) {
+func (r *countingRoomSessions) LookupSessionId(ctx context.Context, backend *talk.Backend, roomSessionId api.RoomSessionId, disconnectReason string) (api.PublicSessionId, error) {
 	r.calls.Add(1)
-	return r.RoomSessions.LookupSessionId(ctx, roomSessionId, disconnectReason)
+	return r.RoomSessions.LookupSessionId(ctx, backend, roomSessionId, disconnectReason)
 }
 
 func TestBackendServer_LookupByRoomSessionIdUnknown(t *testing.T) {
@@ -2672,7 +2675,7 @@ func TestBackendServer_LookupByRoomSessionIdUnknown(t *testing.T) {
 
 	// Unknown sessions are not retried.
 	start := time.Now()
-	if sid, err := b.lookupByRoomSessionId(t.Context(), "unknown"); assert.NoError(err) {
+	if sid, err := b.lookupByRoomSessionId(t.Context(), nil, "unknown"); assert.NoError(err) {
 		assert.Empty(sid)
 	}
 	assert.Less(time.Since(start), roomSessionLookupRetryDelay)
@@ -2697,14 +2700,14 @@ func TestBackendServer_LookupByRoomSessionIdWaitsForJoin(t *testing.T) {
 					publicId: "session1",
 				}
 				roomSessionId := api.RoomSessionId("room-session-1")
-				finished := roomSessions.StartJoin(roomSessionId)
+				finished := roomSessions.StartJoin(nil, roomSessionId)
 
 				var done atomic.Bool
 				var sid api.PublicSessionId
 				go func() {
 					defer done.Store(true)
 					var err error
-					sid, err = b.lookupByRoomSessionId(t.Context(), roomSessionId)
+					sid, err = b.lookupByRoomSessionId(t.Context(), nil, roomSessionId)
 					assert.NoError(err)
 				}()
 
@@ -2714,7 +2717,7 @@ func TestBackendServer_LookupByRoomSessionIdWaitsForJoin(t *testing.T) {
 				assert.False(done.Load())
 
 				// Lookups to disconnect previous sessions don't wait.
-				_, err = roomSessions.LookupSessionId(t.Context(), roomSessionId, "reason")
+				_, err = roomSessions.LookupSessionId(t.Context(), nil, roomSessionId, "reason")
 				assert.ErrorIs(err, ErrNoSuchRoomSession)
 
 				if failJoin {

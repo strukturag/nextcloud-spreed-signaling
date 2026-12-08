@@ -3823,10 +3823,10 @@ func TestJoinRoomTwice(t *testing.T) {
 	// The room session id of the first join is kept, the backend didn't register
 	// the room session id of the second join.
 	assert.Equal(roomSessionId, session.RoomSessionId())
-	if sid, err := hub.roomSessions.GetSessionId(roomSessionId); assert.NoError(err) {
+	if sid, err := hub.roomSessions.GetSessionId(session.Backend(), roomSessionId); assert.NoError(err) {
 		assert.Equal(hello.Hello.SessionId, sid)
 	}
-	_, err := hub.roomSessions.GetSessionId(roomSessionId2)
+	_, err := hub.roomSessions.GetSessionId(session.Backend(), roomSessionId2)
 	assert.ErrorIs(err, ErrNoSuchRoomSession)
 }
 
@@ -5054,7 +5054,7 @@ func TestClientTakeoverRoomSessionSlowPreviousClient(t *testing.T) {
 	roomMsg = MustSucceed3(t, client2.JoinRoomWithRoomSession, joinCtx, roomId, roomSessionid)
 	require.Equal(roomId, roomMsg.Room.RoomId)
 
-	sid, err := hub.GetSessionIdByRoomSessionId(ctx, roomSessionid, false)
+	sid, err := hub.GetSessionIdByRoomSessionId(ctx, session1.Backend(), roomSessionid, false)
 	require.NoError(err)
 	assert.Equal(hello2.Hello.SessionId, sid)
 
@@ -5072,7 +5072,7 @@ func TestClientTakeoverRoomSessionSlowPreviousClient(t *testing.T) {
 	assert.Nil(hub.GetSessionByPublicId(hello1.Hello.SessionId))
 
 	// The mapping of the new session is not removed by the closed session.
-	sid, err = hub.GetSessionIdByRoomSessionId(ctx, roomSessionid, false)
+	sid, err = hub.GetSessionIdByRoomSessionId(ctx, session1.Backend(), roomSessionid, false)
 	require.NoError(err)
 	assert.Equal(hello2.Hello.SessionId, sid)
 }
@@ -5875,6 +5875,64 @@ func TestSendBetweenDifferentUrls(t *testing.T) {
 	}
 	if checkReceiveClientMessage(ctx, t, client2, "session", hello1.Hello, &payload) {
 		assert.Equal(data1, payload)
+	}
+}
+
+func TestSameRoomSessionIdOnDifferentBackends(t *testing.T) {
+	t.Parallel()
+	require := require.New(t)
+	assert := assert.New(t)
+	hub, _, _, server := CreateHubWithMultipleBackendsForTest(t)
+
+	ctx, cancel := context.WithTimeout(context.Background(), testTimeout)
+	defer cancel()
+
+	client1 := NewTestClient(t, server, hub)
+	defer client1.CloseWithBye()
+
+	params1 := TestBackendClientAuthParams{
+		UserId: "user1",
+	}
+	require.NoError(client1.SendHelloParams(server.URL+"/one", api.HelloVersionV1, "client", nil, params1))
+	hello1 := MustSucceed1(t, client1.RunUntilHello, ctx)
+
+	client2 := NewTestClient(t, server, hub)
+	defer client2.CloseWithBye()
+
+	params2 := TestBackendClientAuthParams{
+		UserId: "user2",
+	}
+	require.NoError(client2.SendHelloParams(server.URL+"/two", api.HelloVersionV1, "client", nil, params2))
+	hello2 := MustSucceed1(t, client2.RunUntilHello, ctx)
+
+	session1 := hub.GetSessionByPublicId(hello1.Hello.SessionId)
+	require.NotNil(session1)
+	session2 := hub.GetSessionByPublicId(hello2.Hello.SessionId)
+	require.NotNil(session2)
+	require.NotEqual(session1.Backend().Id(), session2.Backend().Id())
+
+	roomId := "test-room"
+	roomSessionId := api.RoomSessionId("the-room-session-id")
+	roomMsg := MustSucceed3(t, client1.JoinRoomWithRoomSession, ctx, roomId, roomSessionId)
+	require.Equal(roomId, roomMsg.Room.RoomId)
+	client1.RunUntilJoined(ctx, hello1.Hello)
+
+	// A session of a different backend joining with the same room session id
+	// must not disconnect the session of the first backend.
+	roomMsg = MustSucceed3(t, client2.JoinRoomWithRoomSession, ctx, roomId, roomSessionId)
+	require.Equal(roomId, roomMsg.Room.RoomId)
+	client2.RunUntilJoined(ctx, hello2.Hello)
+
+	ctx2, cancel2 := context.WithTimeout(ctx, 200*time.Millisecond)
+	defer cancel2()
+	client1.EnsureNoMessage(ctx2)
+
+	assert.Equal(session1, hub.GetSessionByPublicId(hello1.Hello.SessionId))
+	if sid, err := hub.GetSessionIdByRoomSessionId(ctx, session1.Backend(), roomSessionId, false); assert.NoError(err) {
+		assert.Equal(hello1.Hello.SessionId, sid)
+	}
+	if sid, err := hub.GetSessionIdByRoomSessionId(ctx, session2.Backend(), roomSessionId, false); assert.NoError(err) {
+		assert.Equal(hello2.Hello.SessionId, sid)
 	}
 }
 
@@ -7876,13 +7934,13 @@ func TestClusteredUnknownRoomSessionIdNotFound(t *testing.T) {
 	defer cancel()
 
 	for _, grpcClient := range hub1.rpcClients.GetClients() {
-		id, err := grpcClient.LookupSessionId(ctx, "unknown-room-sessionid", "")
+		id, err := grpcClient.LookupSessionId(ctx, "unknown-room-sessionid", nil, "")
 		assert.Empty(id)
 		assert.ErrorIs(err, grpc.ErrNoSuchRoomSession)
 	}
 
 	for _, grpcClient := range hub2.rpcClients.GetClients() {
-		id, err := grpcClient.LookupSessionId(ctx, "unknown-room-sessionid", "")
+		id, err := grpcClient.LookupSessionId(ctx, "unknown-room-sessionid", nil, "")
 		assert.Empty(id)
 		assert.ErrorIs(err, grpc.ErrNoSuchRoomSession)
 	}
