@@ -7801,6 +7801,11 @@ func TestHubGetPublisherIdForSessionId(t *testing.T) {
 
 	client, hello := NewTestClientWithHello(ctx, t, server, hub, testDefaultUserId)
 
+	roomId := "test-room"
+	roomMsg := MustSucceed2(t, client.JoinRoom, ctx, roomId)
+	require.Equal(roomId, roomMsg.Room.RoomId)
+	client.RunUntilJoined(ctx, hello.Hello)
+
 	done := make(chan struct{})
 	go func() {
 		defer close(done)

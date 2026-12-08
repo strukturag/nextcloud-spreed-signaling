@@ -64,6 +64,10 @@ var (
 	// errRoomRequestSuperseded is the cancel cause of a pending room request
 	// that was replaced by a newer room request of the same session.
 	errRoomRequestSuperseded = errors.New("room request superseded")
+
+	// ErrNotInRoom is returned if a session tries to publish media while not
+	// being joined to a room.
+	ErrNotInRoom = errors.New("not in a room")
 )
 
 type pendingRoomRequest struct {
@@ -1255,6 +1259,12 @@ func (s *ClientSession) GetOrCreatePublisher(ctx context.Context, mcu sfu.SFU, s
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
+	// Media may only be published in the room the session is currently in.
+	room := s.GetRoom()
+	if room == nil {
+		return nil, ErrNotInRoom
+	}
+
 	mediaTypes, err := s.checkOfferTypeLocked(streamType, data)
 	if err != nil {
 		return nil, err
@@ -1313,6 +1323,14 @@ func (s *ClientSession) GetOrCreatePublisher(ctx context.Context, mcu sfu.SFU, s
 		}
 		s.mu.Lock()
 		defer s.mu.Unlock()
+		if s.GetRoom() != room {
+			// The session left the room while the publisher was being created.
+			go func(pub sfu.Publisher) {
+				closeCtx := context.Background()
+				pub.Close(closeCtx)
+			}(publisher)
+			return nil, ErrNotInRoom
+		}
 		if s.publishers == nil {
 			s.publishers = make(map[sfu.StreamType]sfu.Publisher)
 		}
