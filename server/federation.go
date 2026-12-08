@@ -27,6 +27,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"math/rand/v2"
 	"net"
 	"strconv"
 	"strings"
@@ -49,6 +50,12 @@ const (
 
 	initialFederationReconnectInterval = 100 * time.Millisecond
 	maxFederationReconnectInterval     = 8 * time.Second
+
+	// Minimum time a connection must have been established (with a successful
+	// "hello") before the reconnect interval is reset. This prevents remote
+	// servers from triggering fast reconnect loops by closing the connection
+	// directly after the "hello".
+	federationStableConnectionInterval = 30 * time.Second
 
 	// Maximum time to wait for the remote server to confirm the close request
 	// before closing the connection.
@@ -112,7 +119,11 @@ type FederationClient struct {
 	closer   *internal.Closer
 	// +checklocks:mu
 	reconnectDelay time.Duration
-	reconnecting   atomic.Bool
+	// Time the "hello" on the current connection succeeded, zero if not
+	// established (yet).
+	// +checklocks:mu
+	established  time.Time
+	reconnecting atomic.Bool
 	// +checklocks:mu
 	reconnectFunc *time.Timer
 	// Id to resume the remote session and messages to send after it was
@@ -272,6 +283,11 @@ func (c *FederationClient) connect(ctx context.Context) error {
 	}
 
 	c.logger.Printf("Federation connection established to %s for %s", c.URL(), c.session.PublicId())
+
+	// A new "hello" will be sent after the "welcome" of the new connection.
+	c.helloMu.Lock()
+	c.helloMsgId = ""
+	c.helloMu.Unlock()
 
 	c.mu.Lock()
 	defer c.mu.Unlock()
@@ -435,10 +451,14 @@ func (c *FederationClient) closeConnection(withBye bool) {
 	}()
 }
 
-func (c *FederationClient) resetReconnect() {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	c.reconnectDelay = initialFederationReconnectInterval
+// getReconnectJitter returns a random duration in the range [-interval/2, interval/2)
+// to spread reconnects of multiple clients to the same remote server.
+func getReconnectJitter(interval time.Duration) time.Duration {
+	if interval <= 0 {
+		return 0
+	}
+
+	return time.Duration(rand.Int64N(int64(interval))) - (interval / 2)
 }
 
 func (c *FederationClient) scheduleReconnect() {
@@ -467,10 +487,19 @@ func (c *FederationClient) scheduleReconnectLocked() {
 	}
 	c.closeConnection(false)
 
+	if !c.established.IsZero() {
+		// Only reset the reconnect interval if the previous connection was stable,
+		// otherwise remote servers could cause fast reconnect loops.
+		if time.Since(c.established) >= federationStableConnectionInterval {
+			c.reconnectDelay = initialFederationReconnectInterval
+		}
+		c.established = time.Time{}
+	}
+
 	if c.reconnectFunc != nil {
 		c.reconnectFunc.Stop()
 	}
-	c.reconnectFunc = time.AfterFunc(c.reconnectDelay, c.reconnect)
+	c.reconnectFunc = time.AfterFunc(c.reconnectDelay+getReconnectJitter(c.reconnectDelay), c.reconnect)
 	c.reconnectDelay *= 2
 	if c.reconnectDelay > maxFederationReconnectInterval {
 		c.reconnectDelay = maxFederationReconnectInterval
@@ -619,13 +648,6 @@ func (c *FederationClient) closeWithError(err error) {
 	})
 }
 
-func (c *FederationClient) sendHello(auth *api.FederationAuthParams) error {
-	c.helloMu.Lock()
-	defer c.helloMu.Unlock()
-
-	return c.sendHelloLocked(auth)
-}
-
 // +checklocks:c.helloMu
 func (c *FederationClient) sendHelloLocked(auth *api.FederationAuthParams) error {
 	c.helloMsgId = internal.RandomString(8)
@@ -665,58 +687,77 @@ func (c *FederationClient) processWelcome(msg *api.ServerMessage) {
 		return
 	}
 
+	c.helloMu.Lock()
+	defer c.helloMu.Unlock()
+
+	if c.helloMsgId != "" {
+		// Only one "hello" is sent per connection, ignore additional "welcome"
+		// messages so remote servers can't trigger "hello" loops.
+		c.logger.Printf("Ignore welcome from %s for %s while hello is pending", c.URL(), c.session.PublicId())
+		return
+	}
+
 	federationParams := &api.FederationAuthParams{
 		Token: c.federation.Load().Token,
 	}
-	if err := c.sendHello(federationParams); err != nil {
+	if err := c.sendHelloLocked(federationParams); err != nil {
 		c.logger.Printf("Error sending hello message to %s for %s: %s", c.URL(), c.session.PublicId(), err)
 		c.closeWithError(err)
 	}
 }
 
-func (c *FederationClient) processHello(msg *api.ServerMessage) {
-	c.resetReconnect()
+// resetResumeId clears the resume id and the pending messages. Returns "false"
+// if no remote session was being resumed.
+func (c *FederationClient) resetResumeId() bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
 
+	if c.resumeId == "" {
+		return false
+	}
+
+	c.resumeId = ""
+	c.pendingMessages = nil
+	c.pendingMessagesSize = 0
+	return true
+}
+
+func (c *FederationClient) processHello(msg *api.ServerMessage) {
 	c.helloMu.Lock()
 	defer c.helloMu.Unlock()
 
-	if msg.Id != c.helloMsgId {
-		c.logger.Printf("Received hello response %+v for unknown request, expected %s", msg, c.helloMsgId)
-		if err := c.sendHelloLocked(c.helloAuth); err != nil {
-			c.closeWithError(err)
-		}
+	if c.helloMsgId == "" || msg.Id != c.helloMsgId {
+		// Don't send another "hello" so remote servers can't trigger loops.
+		c.logger.Printf("Ignore hello response %+v from %s for unknown request, expected %s", msg, c.URL(), c.helloMsgId)
+		return
+	} else if msg.Type != "hello" && msg.Type != "error" {
+		c.logger.Printf("Ignore unknown hello response from federated client for %s to %s: %+v", c.session.PublicId(), c.URL(), msg)
 		return
 	}
 
 	c.helloMsgId = ""
 	if msg.Type == "error" {
-		switch msg.Error.Code {
-		case "no_such_session":
-			// Resume failed (e.g. remote has restarted), try to connect new session
-			// which may fail if the auth token has expired in the meantime.
-			c.mu.Lock()
-			c.resumeId = ""
-			c.pendingMessages = nil
-			c.pendingMessagesSize = 0
-			c.mu.Unlock()
-			if err := c.sendHelloLocked(c.helloAuth); err != nil {
-				c.closeWithError(err)
+		if msg.Error.Code == "no_such_session" {
+			if c.resetResumeId() {
+				// Resume failed (e.g. remote has restarted), try to connect new session
+				// which may fail if the auth token has expired in the meantime. This
+				// happens at most once per connection as the new "hello" doesn't
+				// resume a session.
+				if err := c.sendHelloLocked(c.helloAuth); err != nil {
+					c.closeWithError(err)
+				}
+				return
 			}
-		default:
-			c.logger.Printf("Received hello error from federated client for %s to %s: %+v", c.session.PublicId(), c.URL(), msg)
-			c.closeWithError(msg.Error)
 		}
-		return
-	} else if msg.Type != "hello" {
-		c.logger.Printf("Received unknown hello response from federated client for %s to %s: %+v", c.session.PublicId(), c.URL(), msg)
-		if err := c.sendHelloLocked(c.helloAuth); err != nil {
-			c.closeWithError(err)
-		}
+
+		c.logger.Printf("Received hello error from federated client for %s to %s: %+v", c.session.PublicId(), c.URL(), msg)
+		c.closeWithError(msg.Error)
 		return
 	}
 
 	c.hello.Store(msg.Hello)
 	c.mu.Lock()
+	c.established = time.Now()
 	newSession := c.resumeId == ""
 	if newSession {
 		c.resumeId = msg.Hello.ResumeId

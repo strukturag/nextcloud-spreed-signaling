@@ -3069,3 +3069,202 @@ func Test_FederationConnectThrottled(t *testing.T) {
 	client.RunUntilError(ctx, "federation_error") // nolint
 	assert.EqualValues(11, remoteRequests.Load())
 }
+
+const federationTestWelcome = `{"type":"welcome","welcome":{"version":"1.0","features":["federation"]}}`
+
+func federationTestHelloResponse(id string) []byte {
+	return fmt.Appendf(nil, `{"type":"hello","id":%q,"hello":{"version":"1.0","sessionid":"remote-session-id","resumeid":"remote-resume-id"}}`, id)
+}
+
+func Test_FederationReconnectIntervalNotResetByRemote(t *testing.T) {
+	t.Parallel()
+	require := require.New(t)
+	assert := assert.New(t)
+	ctx, cancel := context.WithTimeout(context.Background(), testTimeout)
+	defer cancel()
+	s := newFederationTestSetup(ctx, t)
+
+	// Remote server that closes the connection directly after the "hello".
+	var connections atomic.Int32
+	remote := newMaliciousFederationServer(t, func(conn *websocket.Conn) {
+		connections.Add(1)
+		if err := conn.WriteMessage(websocket.TextMessage, []byte(federationTestWelcome)); err != nil {
+			return
+		}
+		var hello api.ClientMessage
+		if err := conn.ReadJSON(&hello); err != nil || hello.Type != "hello" {
+			return
+		}
+		conn.WriteMessage(websocket.TextMessage, federationTestHelloResponse(hello.Id)) // nolint
+	})
+
+	msg := s.message("join-room-fed")
+	msg.Room.Federation.SignalingUrl = remote.URL + "/"
+	require.NoError(msg.CheckValid())
+	fed, err := NewFederationClient(ctx, s.hub2, s.session2, msg)
+	require.NoError(err)
+	defer fed.Close()
+	fed.signalReady()
+
+	// The reconnect interval keeps increasing although each connection gets a
+	// successful "hello" (100ms + 200ms + 400ms + 800ms until the 5th connection).
+	require.Eventually(func() bool {
+		return connections.Load() >= 5
+	}, testTimeout/2, 10*time.Millisecond)
+	fed.mu.Lock()
+	delay := fed.reconnectDelay
+	fed.mu.Unlock()
+	assert.GreaterOrEqual(delay, 1600*time.Millisecond)
+}
+
+func Test_FederationReconnectIntervalResetAfterStableConnection(t *testing.T) {
+	t.Parallel()
+	require := require.New(t)
+	assert := assert.New(t)
+	ctx, cancel := context.WithTimeout(context.Background(), testTimeout)
+	defer cancel()
+	s := newFederationTestSetup(ctx, t)
+
+	fed := s.joinFederated(t, "join-room-fed")
+	s.client2.RunUntilJoined(ctx, s.hello1.Hello, s.hello2.Hello)
+
+	fed.mu.Lock()
+	require.False(fed.established.IsZero())
+
+	// The interval is not reset if the connection was not stable.
+	fed.established = time.Now().Add(-time.Second)
+	fed.reconnectDelay = 4 * time.Second
+	fed.scheduleReconnectLocked()
+	assert.Equal(maxFederationReconnectInterval, fed.reconnectDelay)
+	assert.True(fed.established.IsZero())
+
+	// The interval is reset if the previous connection was stable.
+	fed.established = time.Now().Add(-federationStableConnectionInterval)
+	fed.reconnectDelay = 4 * time.Second
+	fed.scheduleReconnectLocked()
+	assert.Equal(2*initialFederationReconnectInterval, fed.reconnectDelay)
+	assert.True(fed.established.IsZero())
+	fed.mu.Unlock()
+
+	// The client reconnects with the initial interval.
+	assert.Eventually(func() bool {
+		fed.mu.Lock()
+		defer fed.mu.Unlock()
+		return !fed.established.IsZero()
+	}, time.Second, time.Millisecond)
+}
+
+func Test_FederationNoHelloLoop(t *testing.T) {
+	t.Parallel()
+	require := require.New(t)
+	assert := assert.New(t)
+	ctx, cancel := context.WithTimeout(context.Background(), testTimeout)
+	defer cancel()
+	s := newFederationTestSetup(ctx, t)
+
+	result := make(chan *api.ClientMessage, 1)
+	remote := newMaliciousFederationServer(t, func(conn *websocket.Conn) {
+		defer close(result)
+		if !assert.NoError(conn.WriteMessage(websocket.TextMessage, []byte(federationTestWelcome))) {
+			return
+		}
+		var hello api.ClientMessage
+		if !assert.NoError(conn.ReadJSON(&hello)) || !assert.Equal("hello", hello.Type, "%+v", hello) {
+			return
+		}
+
+		// Additional "welcome" messages and responses that don't belong to the
+		// "hello" request must not trigger sending another "hello".
+		for range 5 {
+			for _, data := range []string{
+				federationTestWelcome,
+				string(federationTestHelloResponse("unknown-id")),
+				`{"type":"error","id":"unknown-id","error":{"code":"no_such_session","message":"Unknown session."}}`,
+				`{"type":"error","error":{"code":"no_such_session","message":"Unknown session."}}`,
+				fmt.Sprintf(`{"type":"room","id":%q,"room":{"roomid":"remote-room"}}`, hello.Id),
+			} {
+				if !assert.NoError(conn.WriteMessage(websocket.TextMessage, []byte(data))) {
+					return
+				}
+			}
+		}
+		if !assert.NoError(conn.WriteMessage(websocket.TextMessage, federationTestHelloResponse(hello.Id))) {
+			return
+		}
+
+		var next api.ClientMessage
+		if assert.NoError(conn.ReadJSON(&next)) {
+			result <- &next
+		}
+	})
+
+	msg := s.message("join-room-fed")
+	msg.Room.Federation.SignalingUrl = remote.URL + "/"
+	require.NoError(msg.CheckValid())
+	fed, err := NewFederationClient(ctx, s.hub2, s.session2, msg)
+	require.NoError(err)
+	defer fed.Close()
+	fed.signalReady()
+
+	select {
+	case next := <-result:
+		// The next message after the successful "hello" is the join request.
+		if assert.NotNil(next) {
+			assert.Equal("room", next.Type, "%+v", next)
+		}
+	case <-ctx.Done():
+		require.NoError(ctx.Err())
+	}
+}
+
+func Test_FederationNoSuchSessionWithoutResume(t *testing.T) {
+	t.Parallel()
+	require := require.New(t)
+	assert := assert.New(t)
+	ctx, cancel := context.WithTimeout(context.Background(), testTimeout)
+	defer cancel()
+	s := newFederationTestSetup(ctx, t)
+
+	result := make(chan *api.ClientMessage, 1)
+	remote := newMaliciousFederationServer(t, func(conn *websocket.Conn) {
+		defer close(result)
+		if !assert.NoError(conn.WriteMessage(websocket.TextMessage, []byte(federationTestWelcome))) {
+			return
+		}
+		var hello api.ClientMessage
+		if !assert.NoError(conn.ReadJSON(&hello)) || !assert.Equal("hello", hello.Type, "%+v", hello) {
+			return
+		}
+		assert.Empty(hello.Hello.ResumeId)
+
+		// A "no_such_session" error for a "hello" that didn't resume a session
+		// must not trigger sending another "hello".
+		if !assert.NoError(conn.WriteMessage(websocket.TextMessage, fmt.Appendf(nil, `{"type":"error","id":%q,"error":{"code":"no_such_session","message":"Unknown session."}}`, hello.Id))) {
+			return
+		}
+
+		var next api.ClientMessage
+		if assert.NoError(conn.ReadJSON(&next)) {
+			result <- &next
+		}
+	})
+
+	msg := s.message("join-room-fed")
+	msg.Room.Federation.SignalingUrl = remote.URL + "/"
+	require.NoError(msg.CheckValid())
+	fed, err := NewFederationClient(ctx, s.hub2, s.session2, msg)
+	require.NoError(err)
+	defer fed.Close()
+	fed.signalReady()
+
+	select {
+	case next := <-result:
+		// The client was closed.
+		if assert.NotNil(next) {
+			assert.Equal("bye", next.Type, "%+v", next)
+		}
+	case <-ctx.Done():
+		require.NoError(ctx.Err())
+	}
+	assert.True(fed.closer.IsClosed())
+}
