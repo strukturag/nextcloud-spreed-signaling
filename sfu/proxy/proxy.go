@@ -2363,6 +2363,17 @@ func (m *proxySFU) NewSubscriber(ctx context.Context, listener sfu.Listener, pub
 		getctx, cancel := context.WithCancel(ctx)
 		defer cancel()
 
+		// Multiple lookups could find the publisher at the same time, only the
+		// first result is used. Must not block so the lookups can finish.
+		sendResult := func(info *proxyPublisherInfo) bool {
+			select {
+			case ch <- info:
+				return true
+			default:
+				return false
+			}
+		}
+
 		var wg sync.WaitGroup
 
 		// Wait for publisher to be created locally.
@@ -2374,16 +2385,16 @@ func (m *proxySFU) NewSubscriber(ctx context.Context, listener sfu.Listener, pub
 				id, found := conn.publisherIds[sfu.GetStreamId(publisher, streamType)]
 				conn.publishersLock.Unlock()
 				if !found {
-					ch <- &proxyPublisherInfo{
+					sendResult(&proxyPublisherInfo{
 						err: fmt.Errorf("unknown id for local %s publisher %s", streamType, publisher),
-					}
+					})
 					return
 				}
 
-				ch <- &proxyPublisherInfo{
+				sendResult(&proxyPublisherInfo{
 					id:   id,
 					conn: conn,
-				}
+				})
 			}
 		})
 
@@ -2409,6 +2420,7 @@ func (m *proxySFU) NewSubscriber(ctx context.Context, listener sfu.Listener, pub
 					connections := m.connections
 					m.connectionsMu.RUnlock()
 					var publisherConn *proxyConnection
+					var temporaryConn bool
 					for _, conn := range connections {
 						if conn.rawUrl != url || !ip.Equal(conn.ip) {
 							continue
@@ -2426,6 +2438,7 @@ func (m *proxySFU) NewSubscriber(ctx context.Context, listener sfu.Listener, pub
 							return
 						}
 
+						temporaryConn = true
 						publisherConn.setTemporary()
 						publisherConn.start()
 						if err := publisherConn.waitUntilConnected(ctx); err != nil {
@@ -2446,22 +2459,22 @@ func (m *proxySFU) NewSubscriber(ctx context.Context, listener sfu.Listener, pub
 						m.connectionsMu.Unlock()
 					}
 
-					ch <- &proxyPublisherInfo{
+					if !sendResult(&proxyPublisherInfo{
 						id:    id,
 						conn:  publisherConn,
 						token: publisherToken,
+					}) && temporaryConn {
+						// Publisher was already found through another lookup.
+						publisherConn.closeIfEmpty()
 					}
 				})
 			}
 		}
 
 		wg.Wait()
-		select {
-		case ch <- &proxyPublisherInfo{
+		sendResult(&proxyPublisherInfo{
 			err: fmt.Errorf("no %s publisher %s found", streamType, publisher),
-		}:
-		default:
-		}
+		})
 
 		select {
 		case info := <-ch:

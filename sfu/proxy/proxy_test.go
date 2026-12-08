@@ -1608,6 +1608,122 @@ func Test_ProxyRemotePublisherWait(t *testing.T) {
 	}
 }
 
+type barrierPublisherHub struct {
+	*publisherHub
+
+	barrier *sync.WaitGroup
+}
+
+func (h *barrierPublisherHub) GetPublisherIdForSessionId(ctx context.Context, sessionId api.PublicSessionId, streamType sfu.StreamType) (*grpc.GetPublisherIdReply, error) {
+	reply, err := h.publisherHub.GetPublisherIdForSessionId(ctx, sessionId, streamType)
+	// Only return once all hubs have found the publisher, so the subscriber
+	// receives multiple results.
+	h.barrier.Done()
+	h.barrier.Wait()
+	return reply, err
+}
+
+func Test_ProxyRemotePublisherFoundMultiple(t *testing.T) {
+	t.Parallel()
+
+	require := require.New(t)
+	assert := assert.New(t)
+	embedEtcd := etcdtest.NewServerForTest(t)
+
+	grpcServer1, addr1 := grpctest.NewServerForTest(t)
+	grpcServer2, addr2 := grpctest.NewServerForTest(t)
+	grpcServer3, addr3 := grpctest.NewServerForTest(t)
+
+	var barrier sync.WaitGroup
+	barrier.Add(2)
+	hub1 := &barrierPublisherHub{
+		publisherHub: newPublisherHub(),
+		barrier:      &barrier,
+	}
+	hub2 := &barrierPublisherHub{
+		publisherHub: newPublisherHub(),
+		barrier:      &barrier,
+	}
+	hub3 := newPublisherHub()
+	grpcServer1.SetHub(hub1)
+	grpcServer2.SetHub(hub2)
+	grpcServer3.SetHub(hub3)
+
+	embedEtcd.SetValue("/grpctargets/one", []byte("{\"address\":\""+addr1+"\"}"))
+	embedEtcd.SetValue("/grpctargets/two", []byte("{\"address\":\""+addr2+"\"}"))
+	embedEtcd.SetValue("/grpctargets/three", []byte("{\"address\":\""+addr3+"\"}"))
+
+	server1 := testserver.NewProxyServerForTest(t, "DE")
+	server2 := testserver.NewProxyServerForTest(t, "DE")
+
+	mcu1, _ := newMcuProxyForTestWithOptions(t, testserver.ProxyTestOptions{
+		Etcd: embedEtcd,
+		Servers: []testserver.ProxyTestServer{
+			server1,
+		},
+	}, 1, nil)
+	mcu2, _ := newMcuProxyForTestWithOptions(t, testserver.ProxyTestOptions{
+		Etcd: embedEtcd,
+		Servers: []testserver.ProxyTestServer{
+			server1,
+		},
+	}, 2, nil)
+	mcu3, _ := newMcuProxyForTestWithOptions(t, testserver.ProxyTestOptions{
+		Etcd: embedEtcd,
+		Servers: []testserver.ProxyTestServer{
+			server2,
+		},
+	}, 3, nil)
+
+	ctx, cancel := context.WithTimeout(t.Context(), testTimeout)
+	defer cancel()
+
+	require.NoError(mcu1.rpcClients.WaitForInitialized(ctx))
+	require.NoError(mcu2.rpcClients.WaitForInitialized(ctx))
+	require.NoError(mcu3.rpcClients.WaitForInitialized(ctx))
+	mcu1.rpcClients.WaitForSelfCheck()
+	mcu2.rpcClients.WaitForSelfCheck()
+	mcu3.rpcClients.WaitForSelfCheck()
+
+	pubId := api.PublicSessionId("the-publisher")
+	pubSid := "1234567890"
+	pubListener := mock.NewListener(pubId + "-public")
+	pubInitiator := mock.NewInitiator("DE")
+
+	pub, err := mcu1.NewPublisher(ctx, pubListener, pubId, pubSid, sfu.StreamTypeVideo, sfu.NewPublisherSettings{
+		MediaTypes: sfu.MediaTypeVideo | sfu.MediaTypeAudio,
+	}, pubInitiator)
+	require.NoError(err)
+
+	defer pub.Close(context.Background())
+
+	// Two servers in the cluster report the same publisher.
+	if proxyPub, ok := pub.(*proxyPublisher); assert.True(ok) {
+		hub1.addPublisher(proxyPub)
+		hub2.addPublisher(proxyPub)
+	}
+
+	subListener := mock.NewListener("subscriber-public")
+	subInitiator := mock.NewInitiator("DE")
+
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		sub, err := mcu3.NewSubscriber(ctx, subListener, pubId, sfu.StreamTypeVideo, subInitiator)
+		if !assert.NoError(err) {
+			return
+		}
+
+		defer sub.Close(context.Background())
+	}()
+
+	select {
+	case <-done:
+	case <-ctx.Done():
+		assert.Fail("subscriber creation blocked")
+	}
+}
+
 func Test_ProxyRemotePublisherTemporary(t *testing.T) {
 	t.Parallel()
 
