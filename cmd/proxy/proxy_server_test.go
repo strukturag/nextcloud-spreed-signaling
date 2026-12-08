@@ -2247,8 +2247,22 @@ func TestScheduleShutdownOnResume(t *testing.T) {
 	}
 	require.NoError(client.WriteJSON(hello2))
 
-	if hello3, err := client.RunUntilHello(ctx); assert.NoError(err) {
-		assert.Equal(hello.Hello.SessionId, hello3.Hello.SessionId)
+	// The "shutdown-scheduled" event of "ScheduleShutdown" is sent asynchronously
+	// to the existing session, so it might also be received by the resumed client
+	// (in addition to the event sent after resuming). Duplicate events are fine.
+	runUntilMessageSkipShutdown := func() (*proxy.ServerMessage, error) {
+		for {
+			msg, err := client.RunUntilMessage(ctx)
+			if err != nil || msg.Type != "event" || msg.Event == nil || msg.Event.Type != "shutdown-scheduled" {
+				return msg, err
+			}
+		}
+	}
+
+	if hello3, err := runUntilMessageSkipShutdown(); assert.NoError(err) {
+		if assert.NoError(checkMessageType(hello3, "hello")) {
+			assert.Equal(hello.Hello.SessionId, hello3.Hello.SessionId)
+		}
 	}
 
 	if msg, err := client.RunUntilMessage(ctx); assert.NoError(err) {
@@ -2291,7 +2305,7 @@ func TestScheduleShutdownOnResume(t *testing.T) {
 		},
 	}))
 
-	if message, err := client.RunUntilMessage(ctx); assert.NoError(err) {
+	if message, err := runUntilMessageSkipShutdown(); assert.NoError(err) {
 		assert.Equal("4567", message.Id)
 		if err := checkMessageType(message, "command"); assert.NoError(err) {
 			require.NotEmpty(message.Command.Id)
