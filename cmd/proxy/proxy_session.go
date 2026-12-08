@@ -444,6 +444,10 @@ func (s *ProxySession) NotifyDisconnected() {
 	s.clearRemotePublishers()
 }
 
+func getRemoteKey(hostname string, port int, rtcpPort int) string {
+	return fmt.Sprintf("%s:%d:%d", hostname, port, rtcpPort)
+}
+
 func (s *ProxySession) AddRemotePublisher(publisher sfu.RemoteAwarePublisher, hostname string, port int, rtcpPort int) bool {
 	s.remotePublishersLock.Lock()
 	defer s.remotePublishersLock.Unlock()
@@ -457,7 +461,7 @@ func (s *ProxySession) AddRemotePublisher(publisher sfu.RemoteAwarePublisher, ho
 		s.remotePublishers[publisher] = remote
 	}
 
-	key := fmt.Sprintf("%s:%d%d", hostname, port, rtcpPort)
+	key := getRemoteKey(hostname, port, rtcpPort)
 	if _, found := remote[key]; found {
 		return false
 	}
@@ -481,7 +485,7 @@ func (s *ProxySession) RemoveRemotePublisher(publisher sfu.RemoteAwarePublisher,
 		return
 	}
 
-	key := fmt.Sprintf("%s:%d%d", hostname, port, rtcpPort)
+	key := getRemoteKey(hostname, port, rtcpPort)
 	delete(remote, key)
 	if len(remote) == 0 {
 		delete(s.remotePublishers, publisher)
