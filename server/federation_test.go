@@ -43,6 +43,7 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/strukturag/nextcloud-spreed-signaling/v2/api"
+	"github.com/strukturag/nextcloud-spreed-signaling/v2/async"
 	"github.com/strukturag/nextcloud-spreed-signaling/v2/async/events"
 	"github.com/strukturag/nextcloud-spreed-signaling/v2/client"
 	"github.com/strukturag/nextcloud-spreed-signaling/v2/mock"
@@ -2873,4 +2874,77 @@ func Test_FederationNetworkErrorDetails(t *testing.T) {
 			}, details)
 		}
 	}
+}
+
+func Test_FederationConnectThrottled(t *testing.T) {
+	t.Parallel()
+	assert := assert.New(t)
+	require := require.New(t)
+
+	hub, _, _, server := CreateHubForTest(t)
+
+	var remoteRequests atomic.Int32
+	remote := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		remoteRequests.Add(1)
+		w.WriteHeader(http.StatusNotFound)
+	}))
+	defer remote.Close()
+
+	timing := &throttlerTiming{
+		t:   t,
+		now: time.Now(),
+	}
+	throttler, err := async.NewCustomMemoryThrottler(timing.getNow, timing.doDelay)
+	require.NoError(err)
+	t.Cleanup(func() {
+		throttler.Close()
+	})
+	hub.throttler = throttler
+
+	ctx, cancel := context.WithTimeout(context.Background(), testTimeout)
+	defer cancel()
+
+	client, hello := NewTestClientWithHello(ctx, t, server, hub, testDefaultUserId)
+
+	joinFederated := func() {
+		msg := &api.ClientMessage{
+			Id:   "join-room-fed",
+			Type: "room",
+			Room: &api.RoomClientMessage{
+				RoomId:    "test-room@federated",
+				SessionId: api.RoomSessionId(fmt.Sprintf("test-room@federated-%s", hello.Hello.SessionId)),
+				Federation: &api.RoomFederationMessage{
+					SignalingUrl: remote.URL,
+					NextcloudUrl: remote.URL,
+					RoomId:       "test-room",
+					Token:        "the-token",
+				},
+			},
+		}
+		require.NoError(client.WriteJSON(msg))
+	}
+
+	// Failed connections are throttled with increasing delays.
+	delay := 100 * time.Millisecond
+	for i := range 10 {
+		timing.expectedSleep = delay
+		joinFederated()
+		client.RunUntilError(ctx, "federation_error") // nolint
+		assert.EqualValues(i+1, remoteRequests.Load())
+		delay = min(delay*2, 25*time.Second)
+	}
+
+	// Further requests are blocked without contacting the remote server.
+	timing.expectedSleep = 0
+	joinFederated()
+	client.RunUntilError(ctx, TooManyRequests.Code) // nolint
+	assert.EqualValues(10, remoteRequests.Load())
+
+	// Requests are allowed again after the bruteforce threshold.
+	timing.now = timing.now.Add(31 * time.Minute)
+	// The previous failed attempts are still used to calculate the delay.
+	timing.expectedSleep = 25 * time.Second
+	joinFederated()
+	client.RunUntilError(ctx, "federation_error") // nolint
+	assert.EqualValues(11, remoteRequests.Load())
 }

@@ -2211,6 +2211,23 @@ func (h *Hub) processRoom(sess Session, message *api.ClientMessage) {
 			return
 		}
 
+		// Clients failing to connect to remote servers are throttled to prevent
+		// them from using the server to flood (other) remote servers.
+		var throttle async.ThrottleFunc
+		throttleCtx := log.NewLoggerContext(requestCtx, h.logger)
+		if c := session.GetClient(); c != nil {
+			var err error
+			throttle, err = h.throttler.CheckBruteforce(throttleCtx, c.RemoteAddr(), "FederationConnect")
+			if err == async.ErrBruteforceDetected {
+				session.SendMessage(message.NewErrorServerMessage(TooManyRequests))
+				return
+			} else if err != nil {
+				h.logger.Printf("Error checking for bruteforce: %s", err)
+				session.SendMessage(message.NewWrappedErrorServerMessage(err))
+				return
+			}
+		}
+
 		h.mu.Lock()
 		// The session will join a room, make sure it doesn't expire while connecting.
 		delete(h.anonymousSessions, session)
@@ -2235,6 +2252,9 @@ func (h *Hub) processRoom(sess Session, message *api.ClientMessage) {
 		if client == nil {
 			client, err = NewFederationClient(ctx, h, session, message)
 			created = err == nil
+			if err != nil && throttle != nil {
+				throttle(throttleCtx)
+			}
 		}
 
 		session.roomJoinLock.Lock()
