@@ -1342,6 +1342,102 @@ func TestProxyRemoteSubscriber(t *testing.T) {
 	assert.False(proxyServer.hasRemotePublishers())
 }
 
+type FailingRemotePublisherTestMCU struct {
+	TestMCU
+}
+
+func (m *FailingRemotePublisherTestMCU) NewRemotePublisher(ctx context.Context, listener sfu.Listener, controller sfu.RemotePublisherController, streamType sfu.StreamType) (sfu.RemotePublisher, error) {
+	// Fetching the streams creates a connection to the remote proxy which is
+	// not reachable.
+	ctx, cancel := context.WithTimeout(ctx, 100*time.Millisecond)
+	defer cancel()
+
+	if _, err := controller.GetStreams(ctx); err != nil {
+		return nil, err
+	}
+
+	return nil, errors.New("should not happen")
+}
+
+func (m *FailingRemotePublisherTestMCU) NewRemoteSubscriber(ctx context.Context, listener sfu.Listener, publisher sfu.RemotePublisher) (sfu.RemoteSubscriber, error) {
+	assert.Fail(m.t, "should not be called")
+	return nil, errors.New("not implemented")
+}
+
+func (s *ProxyServer) hasRemoteConnections() bool {
+	s.remoteConnectionsLock.Lock()
+	defer s.remoteConnectionsLock.Unlock()
+
+	return len(s.remoteConnections) > 0
+}
+
+func TestProxyRemoteSubscriberFailedClosesConnection(t *testing.T) {
+	t.Parallel()
+	assert := assert.New(t)
+	require := require.New(t)
+	proxyServer, key, server := newProxyServerForTest(t)
+
+	proxyServer.mcu = &FailingRemotePublisherTestMCU{
+		TestMCU: TestMCU{
+			t: t,
+		},
+	}
+	proxyServer.remoteToken.Store(&remoteToken{
+		id:  "token",
+		key: key,
+	})
+	proxyServer.remoteHostname.Store(new("test-hostname"))
+
+	ctx, cancel := context.WithTimeout(context.Background(), testTimeout)
+	defer cancel()
+
+	client := NewProxyTestClient(ctx, t, server.URL)
+	defer client.CloseWithBye()
+
+	require.NoError(client.SendHello(key))
+
+	if hello, err := client.RunUntilHello(ctx); assert.NoError(err) {
+		assert.NotEmpty(hello.Hello.SessionId, "%+v", hello)
+	}
+
+	_, err := client.RunUntilLoad(ctx, 0)
+	assert.NoError(err)
+
+	publisherId := api.PublicSessionId("the-publisher-id")
+	claims := &proxy.TokenClaims{
+		RegisteredClaims: jwt.RegisteredClaims{
+			IssuedAt: jwt.NewNumericDate(time.Now().Add(-maxTokenAge / 2)),
+			Issuer:   TokenIdForTest,
+			Subject:  string(publisherId),
+		},
+	}
+	token := jwt.NewWithClaims(jwt.SigningMethodRS256, claims)
+	tokenString, err := token.SignedString(key)
+	require.NoError(err)
+
+	require.NoError(client.WriteJSON(&proxy.ClientMessage{
+		Id:   "2345",
+		Type: "command",
+		Command: &proxy.CommandClientMessage{
+			Type:        "create-subscriber",
+			StreamType:  sfu.StreamTypeVideo,
+			PublisherId: publisherId,
+			RemoteUrl:   "http://127.0.0.1:1",
+			RemoteToken: tokenString,
+		},
+	}))
+
+	if message, err := client.RunUntilMessage(ctx); assert.NoError(err) {
+		assert.Equal("2345", message.Id)
+		assert.NoError(checkMessageType(message, "error"))
+	}
+
+	// The connection to the remote proxy must not be kept (and reconnected)
+	// if creating the remote publisher failed.
+	assert.False(proxyServer.hasRemotePublishers())
+	assert.False(proxyServer.hasRemoteConnections())
+}
+
 func TestProxyCloseRemoteOnSessionClose(t *testing.T) {
 	t.Parallel()
 	assert := assert.New(t)

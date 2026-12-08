@@ -1307,9 +1307,16 @@ func (s *ProxyServer) processCommand(ctx context.Context, client *ProxyClient, s
 				publisherId: publisherId,
 			}
 
+			// Register the controller before creating the publisher, so the remote
+			// connection that might get created while doing so is not closed by
+			// a concurrent request and will be closed if creating fails.
+			s.addRemotePublisher(controller)
+
 			var publisher sfu.RemotePublisher
 			publisher, err = remoteMcu.NewRemotePublisher(subCtx, session, controller, cmd.StreamType)
 			if err != nil {
+				// Also closes the remote connection if it is no longer used.
+				s.removeRemotePublisher(controller)
 				handleCreateError(err)
 				return
 			}
@@ -1317,8 +1324,6 @@ func (s *ProxyServer) processCommand(ctx context.Context, client *ProxyClient, s
 			defer func() {
 				go publisher.Close(context.Background())
 			}()
-
-			s.addRemotePublisher(controller)
 
 			subscriber, err = remoteMcu.NewRemoteSubscriber(subCtx, session, publisher)
 			if err != nil {
