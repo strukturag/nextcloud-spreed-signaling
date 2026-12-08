@@ -676,8 +676,32 @@ func TestMessageClientMessageData(t *testing.T) {
 			},
 		},
 		&MessageClientMessageData{
+			Type:     "offer",
+			RoomType: "video",
+			Payload: StringMap{
+				"type": "answer",
+				"sdp":  mock.MockSdpOfferAudioAndVideo,
+			},
+		},
+		&MessageClientMessageData{
+			Type:     "offer",
+			RoomType: "video",
+			Payload: StringMap{
+				"type": 1234,
+				"sdp":  mock.MockSdpOfferAudioAndVideo,
+			},
+		},
+		&MessageClientMessageData{
 			Type:     "answer",
 			RoomType: "video",
+		},
+		&MessageClientMessageData{
+			Type:     "answer",
+			RoomType: "video",
+			Payload: StringMap{
+				"type": "offer",
+				"sdp":  mock.MockSdpAnswerAudioAndVideo,
+			},
 		},
 		&MessageClientMessageData{
 			Type:     "answer",
@@ -725,6 +749,45 @@ func TestMessageClientMessageData(t *testing.T) {
 	}
 
 	testMessages(t, "", valid_messages, invalid_messages)
+}
+
+func TestMessageClientMessageDataPayloadType(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		Type string
+		Sdp  string
+	}{
+		{"offer", mock.MockSdpOfferAudioAndVideo},
+		{"answer", mock.MockSdpAnswerAudioAndVideo},
+	} {
+		t.Run(tc.Type, func(t *testing.T) {
+			t.Parallel()
+			assert := assert.New(t)
+
+			// Missing payload type is set from the message type.
+			msg := &MessageClientMessageData{
+				Type:     tc.Type,
+				RoomType: "video",
+				Payload: StringMap{
+					"sdp": tc.Sdp,
+				},
+			}
+			if assert.NoError(msg.CheckValid()) {
+				assert.Equal(tc.Type, msg.Payload["type"])
+			}
+
+			// Matching payload type is accepted.
+			msg = &MessageClientMessageData{
+				Type:     tc.Type,
+				RoomType: "video",
+				Payload: StringMap{
+					"type": tc.Type,
+					"sdp":  tc.Sdp,
+				},
+			}
+			assert.NoError(msg.CheckValid())
+		})
+	}
 }
 
 func TestByeClientMessage(t *testing.T) {
@@ -1275,6 +1338,55 @@ func TestNoFilterSDPCandidates(t *testing.T) {
 
 	if encoded, err := s.Marshal(); assert.NoError(err) {
 		assert.Equal(mock.MockSdpOfferAudioOnlyNoFilter, strings.ReplaceAll(string(encoded), "\r\n", "\n"))
+	}
+}
+
+func TestFilterSDPCandidatesCaseInsensitive(t *testing.T) {
+	t.Parallel()
+	require := require.New(t)
+	assert := assert.New(t)
+
+	// Janus accepts candidate attributes with any case, so they must also be
+	// filtered independent of the case.
+	offer := strings.ReplaceAll(mock.MockSdpOfferAudioOnly, "a=candidate:", "a=CANDIDATE:")
+	s, err := ParseSDP(offer)
+	require.NoError(err)
+
+	countCandidates := func() int {
+		count := 0
+		for _, m := range s.MediaDescriptions {
+			for _, a := range m.Attributes {
+				if IsICECandidateAttribute(a) {
+					assert.False(a.IsICECandidate(), "should not be detected by pion")
+					count++
+				}
+			}
+		}
+		return count
+	}
+
+	assert.Equal(4, countCandidates())
+
+	blocked, err := container.ParseIPList("192.0.0.0/24, 192.168.0.0/16")
+	require.NoError(err)
+
+	assert.True(FilterSDPCandidates(s, nil, blocked), "should have filtered")
+	assert.Equal(2, countCandidates())
+
+	if encoded, err := s.Marshal(); assert.NoError(err) {
+		expected := strings.ReplaceAll(mock.MockSdpOfferAudioOnlyNoFilter, "a=candidate:", "a=CANDIDATE:")
+		assert.Equal(expected, strings.ReplaceAll(string(encoded), "\r\n", "\n"))
+	}
+}
+
+func TestParseSDPInvalidCandidateCaseInsensitive(t *testing.T) {
+	t.Parallel()
+	assert := assert.New(t)
+
+	for _, key := range []string{"candidate", "Candidate", "CANDIDATE"} {
+		offer := strings.Replace(mock.MockSdpOfferAudioOnly, "a=candidate:0 1 UDP 2122194687 192.0.2.4 61665 typ host", "a="+key+":invalid", 1)
+		_, err := ParseSDP(offer)
+		assert.ErrorContains(err, "Error parsing candidate", "key %s", key)
 	}
 }
 

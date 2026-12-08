@@ -1906,7 +1906,7 @@ func (h *Hub) processHelloInternal(client ClientWithSession, message *api.Client
 	mac := hmac.New(sha256.New, secret)
 	mac.Write([]byte(rnd)) // nolint
 	check := hex.EncodeToString(mac.Sum(nil))
-	if len(rnd) < minTokenRandomLength || check != message.Hello.Auth.InternalParams.Token {
+	if len(rnd) < minTokenRandomLength || !hmac.Equal([]byte(check), []byte(message.Hello.Auth.InternalParams.Token)) {
 		throttle(ctx)
 		client.SendMessage(message.NewErrorServerMessage(InvalidToken))
 		return
@@ -2305,7 +2305,10 @@ func (h *Hub) processRoom(sess Session, message *api.ClientMessage) {
 			return
 		}
 
-		session.SetFederationClient(client)
+		if !session.SetFederationClient(client) {
+			h.logger.Printf("Session %s was closed while joining federated room %s", session.PublicId(), roomId)
+			return
+		}
 		client.signalReady()
 
 		// Prefix room session id to allow using the same signaling server for two Nextcloud instances during development.
@@ -2316,6 +2319,11 @@ func (h *Hub) processRoom(sess Session, message *api.ClientMessage) {
 
 		h.mu.Lock()
 		defer h.mu.Unlock()
+		if session.Context().Err() != nil || client.closer.IsClosed() {
+			// The session or client was closed concurrently and already removed
+			// from the maps, don't add them again.
+			return
+		}
 		h.federatedSessions[session] = true
 		h.federationClients[client] = true
 		return

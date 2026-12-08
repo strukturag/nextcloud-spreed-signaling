@@ -4504,10 +4504,13 @@ func TestRoomBackendRequestSlowSession(t *testing.T) {
 						assert.Equal(roomId, msg.Event.Disinvite.RoomId)
 					}
 				}
-				if msg, ok := client.RunUntilMessage(ctx); ok {
+				// The connection is closed asynchronously after the "disinvite" was
+				// sent, so the room response might not be received.
+				if msg, ok := client.RunUntilMessageOrClosed(ctx); ok && msg != nil {
 					if checkMessageType(t, msg, "room") {
 						assert.Empty(msg.Room.RoomId)
 					}
+					client.RunUntilClosed(ctx)
 				}
 			},
 		},

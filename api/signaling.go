@@ -58,8 +58,9 @@ var (
 	// InvalidHelloVersion is returned if the version in the "hello" message is not supported.
 	InvalidHelloVersion = NewError("invalid_hello_version", "The hello version is not supported.")
 
-	ErrNoSdp      = NewError("no_sdp", "Payload does not contain a SDP.") // +checklocksignore: Global readonly variable.
-	ErrInvalidSdp = NewError("invalid_sdp", "Payload does not contain a valid SDP.")
+	ErrNoSdp          = NewError("no_sdp", "Payload does not contain a SDP.") // +checklocksignore: Global readonly variable.
+	ErrInvalidSdp     = NewError("invalid_sdp", "Payload does not contain a valid SDP.")
+	ErrInvalidSdpType = NewError("invalid_sdp_type", "Payload type does not match message type.")
 
 	ErrNoCandidate      = NewError("no_candidate", "Payload does not contain a candidate.")
 	ErrInvalidCandidate = NewError("invalid_candidate", "Payload does not contain a valid candidate.")
@@ -890,6 +891,13 @@ func (m *MessageClientMessageData) String() string {
 	return string(data)
 }
 
+// IsICECandidateAttribute returns true if the given attribute is an ICE
+// candidate. Other than "sdp.Attribute.IsICECandidate", the attribute name is
+// compared case-insensitive as Janus also accepts candidates with any case.
+func IsICECandidateAttribute(a sdp.Attribute) bool {
+	return strings.EqualFold(a.Key, "candidate")
+}
+
 func ParseSDP(s string) (*sdp.SessionDescription, error) {
 	var sdp sdp.SessionDescription
 	if err := sdp.UnmarshalString(s); err != nil {
@@ -900,7 +908,7 @@ func ParseSDP(s string) (*sdp.SessionDescription, error) {
 
 	for _, m := range sdp.MediaDescriptions {
 		for idx, a := range m.Attributes {
-			if !a.IsICECandidate() {
+			if !IsICECandidateAttribute(a) {
 				continue
 			}
 
@@ -943,6 +951,16 @@ func (m *MessageClientMessageData) CheckValid() error {
 	case "":
 		return errors.New("type missing")
 	case "offer", "answer":
+		// The payload is forwarded as JSEP to the SFU, so its type must match
+		// the type of the message.
+		if payloadType, found := m.Payload["type"]; !found {
+			if m.Payload != nil {
+				m.Payload["type"] = m.Type
+			}
+		} else if payloadType != m.Type {
+			return ErrInvalidSdpType
+		}
+
 		sdpText, ok := GetStringMapEntry[string](m.Payload, "sdp")
 		if !ok {
 			return ErrInvalidSdp
@@ -1018,7 +1036,7 @@ func FilterSDPCandidates(s *sdp.SessionDescription, allowed *container.IPList, b
 	modified := false
 	for _, m := range s.MediaDescriptions {
 		m.Attributes = slices.DeleteFunc(m.Attributes, func(a sdp.Attribute) bool {
-			if !a.IsICECandidate() {
+			if !IsICECandidateAttribute(a) {
 				return false
 			}
 
