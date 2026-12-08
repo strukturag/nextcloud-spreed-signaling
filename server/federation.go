@@ -497,7 +497,8 @@ func (c *FederationClient) readPump(conn *websocket.Conn) {
 	select {
 	case <-c.ready:
 	case <-c.closer.C:
-		return
+		// Closed before being ready, still read until the remote server closes
+		// the connection (all messages will be ignored).
 	}
 
 	conn.SetReadLimit(maxMessageSize)

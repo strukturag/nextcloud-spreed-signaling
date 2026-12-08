@@ -2201,6 +2201,101 @@ func Test_FederationCloseWithBrokenConnection(t *testing.T) {
 	remoteSession.Close()
 }
 
+func Test_FederationCloseWithPendingMessages(t *testing.T) {
+	t.Parallel()
+	assert := assert.New(t)
+	require := require.New(t)
+	ctx, cancel := context.WithTimeout(context.Background(), testTimeout)
+	defer cancel()
+	s := newFederationTestSetup(ctx, t)
+
+	// Remote server that sends messages which are not read by the client before
+	// it is closed, and only reads the messages from the client after that.
+	sendMessages := make(chan struct{})
+	messagesSent := make(chan struct{})
+	startReading := make(chan struct{})
+	type readResult struct {
+		messages []string
+		err      error
+	}
+	readDone := make(chan readResult, 1)
+	upgrader := websocket.Upgrader{}
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		conn, err := upgrader.Upgrade(w, r, http.Header{
+			"X-Spreed-Signaling-Features": []string{api.ServerFeatureFederation},
+		})
+		if !assert.NoError(err) {
+			return
+		}
+		defer conn.Close()
+
+		<-sendMessages
+		// The messages must be larger than the read buffer of the client, so they
+		// are not read from the connection at once.
+		data := []byte(`{"type":"event","event":{"target":"room","type":"message","message":{"roomid":"test-room","data":{"payload":"` + strings.Repeat("x", 16*1024) + `"}}}}`)
+		for range 10 {
+			if !assert.NoError(conn.WriteMessage(websocket.TextMessage, data)) {
+				return
+			}
+		}
+		close(messagesSent)
+
+		<-startReading
+		var result readResult
+		// Sending fails if the client reset the connection. The remote server
+		// then closes the connection without processing the "bye" message.
+		if result.err = conn.WriteMessage(websocket.TextMessage, data); result.err != nil {
+			readDone <- result
+			return
+		}
+		for {
+			msgType, data, err := conn.ReadMessage()
+			if err != nil {
+				result.err = err
+				break
+			}
+			if msgType == websocket.TextMessage {
+				result.messages = append(result.messages, string(data))
+			}
+		}
+		readDone <- result
+	}))
+	defer server.Close()
+
+	msg := s.message("join-room-fed")
+	msg.Room.Federation.SignalingUrl = server.URL + "/"
+	require.NoError(msg.CheckValid())
+	fed, err := NewFederationClient(ctx, s.hub2, s.session2, msg)
+	require.NoError(err)
+
+	// The client is closed while the remote server is still sending messages.
+	fed.signalReady()
+	fed.closer.Close()
+	close(sendMessages)
+	select {
+	case <-messagesSent:
+	case <-ctx.Done():
+		require.NoError(ctx.Err())
+	}
+	// Wait for the messages to arrive at the client.
+	time.Sleep(50 * time.Millisecond)
+	fed.Close()
+
+	// The connection must not have been reset (which happens when closing it
+	// with unread data), so the remote server receives the "bye" message and
+	// the close request.
+	close(startReading)
+	select {
+	case result := <-readDone:
+		if assert.Len(result.messages, 1) {
+			assert.JSONEq(`{"type":"bye"}`, result.messages[0])
+		}
+		assert.True(websocket.IsCloseError(result.err, websocket.CloseNormalClosure), "unexpected error: %v", result.err)
+	case <-ctx.Done():
+		require.NoError(ctx.Err())
+	}
+}
+
 func createFederationSignalingAuthTokenForTest(t *testing.T, key any, issuer string, issuedAt time.Time, expiresAt time.Time, signalingUrl string, nextcloudUrl string) string {
 	t.Helper()
 	claims := &api.RoomFederationAuthClaimsV1{
