@@ -885,6 +885,32 @@ func (h *Hub) GetSessionIdByRoomSessionId(ctx context.Context, roomSessionId api
 	return h.roomSessions.GetSessionId(roomSessionId)
 }
 
+func isSameBackend(a *talk.Backend, b *talk.Backend) bool {
+	return a != nil && b != nil && a.Id() == b.Id()
+}
+
+// isBackendUrl checks if the given url resolves to the given backend. A prefix
+// check of the url is not enough, as urls of other backends could be below the
+// urls of the given backend.
+func (h *Hub) isBackendUrl(backend *talk.Backend, backendUrl string) bool {
+	if backend == nil || backendUrl == "" {
+		return false
+	}
+
+	u, err := url.Parse(backendUrl)
+	if err != nil {
+		return false
+	}
+
+	found := h.backend.GetBackend(u)
+	if found == nil && backend.IsCompat() {
+		// Old-style configuration without urls, all urls belong to the backend.
+		return true
+	}
+
+	return isSameBackend(found, backend)
+}
+
 func (h *Hub) IsSessionIdInCall(sessionId api.PublicSessionId, roomId string, backendUrl string) (bool, bool) {
 	session := h.GetSessionByPublicId(sessionId)
 	if session == nil {
@@ -893,7 +919,7 @@ func (h *Hub) IsSessionIdInCall(sessionId api.PublicSessionId, roomId string, ba
 
 	inCall := true
 	room := session.GetRoom()
-	if room == nil || room.Id() != roomId || !room.Backend().HasUrl(backendUrl) ||
+	if room == nil || room.Id() != roomId || !h.isBackendUrl(room.Backend(), backendUrl) ||
 		(session.ClientType() != api.HelloClientTypeInternal && !room.IsSessionInCall(session)) {
 		// Recipient is not in a room, a different room or not in the call.
 		inCall = false
@@ -950,7 +976,7 @@ func (h *Hub) getDialoutSessions() []*ClientSession {
 
 func (h *Hub) GetDialoutSessions(roomId string, backend *talk.Backend) (result []*ClientSession) {
 	for _, session := range h.getDialoutSessions() {
-		if !backend.HasUrl(session.BackendUrl()) {
+		if !isSameBackend(session.Backend(), backend) {
 			continue
 		}
 
