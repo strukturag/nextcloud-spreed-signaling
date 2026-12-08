@@ -5469,6 +5469,111 @@ loop:
 	}
 }
 
+func TestClientSendOfferPermissionsRevokeAll(t *testing.T) {
+	t.Parallel()
+	require := require.New(t)
+	assert := assert.New(t)
+	hub, _, _, server := CreateHubForTest(t)
+
+	ctx, cancel := context.WithTimeout(context.Background(), testTimeout)
+	defer cancel()
+
+	mcu := sfutest.NewSFU(t)
+	require.NoError(mcu.Start(ctx))
+	defer mcu.Stop()
+
+	hub.SetMcu(mcu)
+
+	client, hello := NewTestClientWithHello(ctx, t, server, hub, testDefaultUserId)
+
+	// Join room by id.
+	roomId := "test-room"
+	roomMsg := MustSucceed2(t, client.JoinRoom, ctx, roomId)
+	require.Equal(roomId, roomMsg.Room.RoomId)
+
+	client.RunUntilJoined(ctx, hello.Hello)
+
+	session := hub.GetSessionByPublicId(hello.Hello.SessionId).(*ClientSession)
+	require.NotNil(session, "Session %s does not exist", hello.Hello.SessionId)
+
+	// Client is allowed to send audio, video and screen.
+	session.SetPermissions([]api.Permission{
+		api.PERMISSION_MAY_PUBLISH_AUDIO,
+		api.PERMISSION_MAY_PUBLISH_VIDEO,
+		api.PERMISSION_MAY_PUBLISH_SCREEN,
+	})
+
+	require.NoError(client.SendMessage(api.MessageClientMessageRecipient{
+		Type:      "session",
+		SessionId: hello.Hello.SessionId,
+	}, api.MessageClientMessageData{
+		Type:     "offer",
+		Sid:      "54321",
+		RoomType: "video",
+		Payload: api.StringMap{
+			"sdp": mock.MockSdpOfferAudioAndVideo,
+		},
+	}))
+
+	require.True(client.RunUntilAnswer(ctx, mock.MockSdpAnswerAudioAndVideo))
+	videoPub := mcu.GetPublisher(hello.Hello.SessionId)
+	require.NotNil(videoPub)
+
+	require.NoError(client.SendMessage(api.MessageClientMessageRecipient{
+		Type:      "session",
+		SessionId: hello.Hello.SessionId,
+	}, api.MessageClientMessageData{
+		Type:     "offer",
+		Sid:      "12345",
+		RoomType: "screen",
+		Payload: api.StringMap{
+			"sdp": mock.MockSdpOfferAudioAndVideo,
+		},
+	}))
+
+	require.True(client.RunUntilAnswer(ctx, mock.MockSdpAnswerAudioAndVideo))
+	screenPub := mcu.GetPublisher(hello.Hello.SessionId)
+	require.NotNil(screenPub)
+	require.NotSame(videoPub, screenPub)
+
+	// Client is no longer allowed to publish anything, this will stop both
+	// publishers.
+	msg := &talk.BackendServerRoomRequest{
+		Type: "participants",
+		Participants: &talk.BackendRoomParticipantsRequest{
+			Changed: api.UserDataList{
+				{
+					"sessionId":   fmt.Sprintf("%s-%s", roomId, hello.Hello.SessionId),
+					"permissions": []api.Permission{},
+				},
+			},
+		},
+	}
+
+	data, err := json.Marshal(msg)
+	require.NoError(err)
+	res, err := performBackendRequest(server.URL+"/api/v1/room/"+roomId, data)
+	require.NoError(err)
+	defer res.Body.Close()
+	body, err := io.ReadAll(res.Body)
+	assert.NoError(err)
+	assert.Equal(http.StatusOK, res.StatusCode, "Expected successful request, got %s", string(body))
+
+	ctx2, cancel2 := context.WithTimeout(ctx, time.Second)
+	defer cancel2()
+
+	for !videoPub.IsClosed() || !screenPub.IsClosed() {
+		if err := ctx2.Err(); err != nil {
+			assert.True(videoPub.IsClosed(), "video publisher was not closed")
+			assert.True(screenPub.IsClosed(), "screen publisher was not closed")
+			break
+		}
+
+		// Give some time to async processing.
+		time.Sleep(time.Millisecond)
+	}
+}
+
 func TestClientRequestOfferNotInRoom(t *testing.T) {
 	t.Parallel()
 	for _, subtest := range clusteredTests {
