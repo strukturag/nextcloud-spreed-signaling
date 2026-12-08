@@ -146,8 +146,9 @@ func (c *RemoteConnection) reconnect() {
 	}
 
 	dialer := websocket.Dialer{
-		Proxy:           http.ProxyFromEnvironment,
-		TLSClientConfig: c.tlsConfig.Load(),
+		Proxy:            http.ProxyFromEnvironment,
+		TLSClientConfig:  c.tlsConfig.Load(),
+		HandshakeTimeout: c.p.getMcuTimeout(),
 	}
 
 	conn, _, err := dialer.DialContext(c.closeCtx, u.String(), nil)

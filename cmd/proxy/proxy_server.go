@@ -1525,7 +1525,10 @@ func (s *ProxyServer) processCommand(ctx context.Context, client *ProxyClient, s
 			return
 		}
 
-		streams, err := publisher.GetStreams(ctx)
+		streamsCtx, cancel := context.WithTimeout(ctx, s.getMcuTimeout())
+		defer cancel()
+
+		streams, err := publisher.GetStreams(streamsCtx)
 		if err != nil {
 			s.logger.Printf("Could not get streams of publisher %s: %s", publisher.Id(), err)
 			session.sendMessage(message.NewWrappedErrorServerMessage(err))
