@@ -1466,7 +1466,6 @@ func (s *ClientSession) processAsyncMessageFromSubject(message *events.AsyncMess
 						go func() {
 							publisher.Close(context.Background())
 						}()
-						return
 					}
 				}
 			}
@@ -1477,7 +1476,6 @@ func (s *ClientSession) processAsyncMessageFromSubject(message *events.AsyncMess
 					go func() {
 						publisher.Close(context.Background())
 					}()
-					return
 				}
 			}
 		}()
