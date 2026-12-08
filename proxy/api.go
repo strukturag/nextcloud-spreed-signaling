@@ -283,6 +283,18 @@ func (m *CommandClientMessage) CheckValid() error {
 			if err != nil {
 				return fmt.Errorf("invalid remote url: %w", err)
 			}
+			switch remoteUrl.Scheme {
+			case "http", "https", "ws", "wss":
+			default:
+				return fmt.Errorf("unsupported remote url scheme: %s", remoteUrl.Scheme)
+			}
+			if remoteUrl.Host == "" {
+				return errors.New("remote url host missing")
+			} else if remoteUrl.User != nil {
+				return errors.New("remote url may not contain user information")
+			} else if remoteUrl.RawQuery != "" || remoteUrl.Fragment != "" {
+				return errors.New("remote url may not contain query or fragment")
+			}
 			m.remoteUrl = remoteUrl
 		}
 	case "delete-publisher":

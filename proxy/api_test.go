@@ -239,6 +239,71 @@ func TestValidate(t *testing.T) {
 					Type:        "create-subscriber",
 					PublisherId: "foo",
 					StreamType:  sfu.StreamTypeVideo,
+					RemoteUrl:   "file:///etc/passwd",
+					RemoteToken: "remote-token",
+				},
+			},
+			"unsupported remote url scheme",
+		},
+		{
+			&ClientMessage{
+				Type: "command",
+				Command: &CommandClientMessage{
+					Type:        "create-subscriber",
+					PublisherId: "foo",
+					StreamType:  sfu.StreamTypeVideo,
+					RemoteUrl:   "https:///path",
+					RemoteToken: "remote-token",
+				},
+			},
+			"remote url host missing",
+		},
+		{
+			&ClientMessage{
+				Type: "command",
+				Command: &CommandClientMessage{
+					Type:        "create-subscriber",
+					PublisherId: "foo",
+					StreamType:  sfu.StreamTypeVideo,
+					RemoteUrl:   "https://user:pass@domain.invalid",
+					RemoteToken: "remote-token",
+				},
+			},
+			"remote url may not contain user information",
+		},
+		{
+			&ClientMessage{
+				Type: "command",
+				Command: &CommandClientMessage{
+					Type:        "create-subscriber",
+					PublisherId: "foo",
+					StreamType:  sfu.StreamTypeVideo,
+					RemoteUrl:   "https://domain.invalid/?foo=bar",
+					RemoteToken: "remote-token",
+				},
+			},
+			"remote url may not contain query or fragment",
+		},
+		{
+			&ClientMessage{
+				Type: "command",
+				Command: &CommandClientMessage{
+					Type:        "create-subscriber",
+					PublisherId: "foo",
+					StreamType:  sfu.StreamTypeVideo,
+					RemoteUrl:   "wss://domain.invalid/proxy/",
+					RemoteToken: "remote-token",
+				},
+			},
+			"",
+		},
+		{
+			&ClientMessage{
+				Type: "command",
+				Command: &CommandClientMessage{
+					Type:        "create-subscriber",
+					PublisherId: "foo",
+					StreamType:  sfu.StreamTypeVideo,
 					RemoteUrl:   "http://domain.invalid",
 					RemoteToken: "remote-token",
 				},
