@@ -188,7 +188,7 @@ func (p *janusPublisher) SendMessage(ctx context.Context, message *api.MessageCl
 	jsep_msg := data.Payload
 	switch data.Type {
 	case "offer":
-		p.deferred <- func() {
+		p.queueDeferred(func() {
 			if data.OfferSdp == nil {
 				// Should have been checked before.
 				go callback(errors.New("no sdp found in offer"), nil)
@@ -241,14 +241,14 @@ func (p *janusPublisher) SendMessage(ctx context.Context, message *api.MessageCl
 
 				callback(nil, jsep)
 			})
-		}
+		}, callback)
 	case "candidate":
 		if api.FilterCandidate(data.Candidate, p.mcu.settings.allowedCandidates.Load(), p.mcu.settings.blockedCandidates.Load()) {
 			go callback(api.ErrCandidateFiltered, nil)
 			return
 		}
 
-		p.deferred <- func() {
+		p.queueDeferred(func() {
 			msgctx, cancel := context.WithTimeout(context.Background(), p.mcu.settings.Timeout())
 			defer cancel()
 
@@ -257,7 +257,7 @@ func (p *janusPublisher) SendMessage(ctx context.Context, message *api.MessageCl
 			} else {
 				go callback(fmt.Errorf("candidate message sid (%s) does not match publisher sid (%s)", data.Sid, p.Sid()), nil)
 			}
-		}
+		}, callback)
 	case "endOfCandidates":
 		// Ignore
 	default:

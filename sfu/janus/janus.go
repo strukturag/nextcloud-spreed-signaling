@@ -61,10 +61,15 @@ const (
 	defaultMcuTimeoutSeconds = 10
 
 	defaultSimulcastHold = 10 * time.Second
+
+	// Maximum number of requests that may be pending for a publisher or
+	// subscriber. Additional requests will be rejected.
+	maxDeferredRequests = 64
 )
 
 var (
 	ErrRemoteStreamsNotSupported = errors.New("need Janus 1.1.0 for remote streams")
+	ErrTooManyPendingRequests    = errors.New("too many pending requests")
 
 	streamTypeUserIds = map[sfu.StreamType]uint64{
 		sfu.StreamTypeVideo:  videoPublisherUserId,
@@ -876,7 +881,7 @@ func (m *janusSFU) NewPublisher(ctx context.Context, listener sfu.Listener, id a
 			maxBitrate: maxBitrate,
 
 			closeChan: make(chan struct{}, 1),
-			deferred:  make(chan func(), 64),
+			deferred:  make(chan func(), maxDeferredRequests),
 		},
 		sdpReady: internal.NewCloser(),
 		id:       id,
@@ -1026,7 +1031,7 @@ func (m *janusSFU) NewSubscriber(ctx context.Context, listener sfu.Listener, pub
 			maxBitrate: pub.MaxBitrate(),
 
 			closeChan: make(chan struct{}, 1),
-			deferred:  make(chan func(), 64),
+			deferred:  make(chan func(), maxDeferredRequests),
 		},
 		publisher: publisher,
 
@@ -1116,7 +1121,7 @@ func (m *janusSFU) getOrCreateRemotePublisher(ctx context.Context, controller sf
 				maxBitrate: maxBitrate,
 
 				closeChan: make(chan struct{}, 1),
-				deferred:  make(chan func(), 64),
+				deferred:  make(chan func(), maxDeferredRequests),
 			},
 
 			sdpReady: internal.NewCloser(),
@@ -1210,7 +1215,7 @@ func (m *janusSFU) NewRemoteSubscriber(ctx context.Context, listener sfu.Listene
 				maxBitrate: pub.MaxBitrate(),
 
 				closeChan: make(chan struct{}, 1),
-				deferred:  make(chan func(), 64),
+				deferred:  make(chan func(), maxDeferredRequests),
 			},
 			publisher: pub.id,
 

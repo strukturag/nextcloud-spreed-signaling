@@ -445,7 +445,7 @@ func (p *janusSubscriber) SendMessage(ctx context.Context, message *api.MessageC
 	case "requestoffer":
 		fallthrough
 	case "sendoffer":
-		p.deferred <- func() {
+		p.queueDeferred(func() {
 			msgctx, cancel := context.WithTimeout(context.Background(), p.mcu.settings.Timeout())
 			defer cancel()
 
@@ -462,9 +462,9 @@ func (p *janusSubscriber) SendMessage(ctx context.Context, message *api.MessageC
 				p.updateRequestedSubstream(stream)
 				p.update(msgctx, stream, callback)
 			}
-		}
+		}, callback)
 	case "answer":
-		p.deferred <- func() {
+		p.queueDeferred(func() {
 			if api.FilterSDPCandidates(data.AnswerSdp, p.mcu.settings.allowedCandidates.Load(), p.mcu.settings.blockedCandidates.Load()) {
 				// Update request with filtered SDP.
 				marshalled, err := data.AnswerSdp.Marshal()
@@ -484,14 +484,14 @@ func (p *janusSubscriber) SendMessage(ctx context.Context, message *api.MessageC
 			} else {
 				go callback(fmt.Errorf("answer message sid (%s) does not match subscriber sid (%s)", data.Sid, p.Sid()), nil)
 			}
-		}
+		}, callback)
 	case "candidate":
 		if api.FilterCandidate(data.Candidate, p.mcu.settings.allowedCandidates.Load(), p.mcu.settings.blockedCandidates.Load()) {
 			go callback(api.ErrCandidateFiltered, nil)
 			return
 		}
 
-		p.deferred <- func() {
+		p.queueDeferred(func() {
 			msgctx, cancel := context.WithTimeout(context.Background(), p.mcu.settings.Timeout())
 			defer cancel()
 
@@ -500,7 +500,7 @@ func (p *janusSubscriber) SendMessage(ctx context.Context, message *api.MessageC
 			} else {
 				go callback(fmt.Errorf("candidate message sid (%s) does not match subscriber sid (%s)", data.Sid, p.Sid()), nil)
 			}
-		}
+		}, callback)
 	case "endOfCandidates":
 		// Ignore
 	case "selectStream":
@@ -516,13 +516,13 @@ func (p *janusSubscriber) SendMessage(ctx context.Context, message *api.MessageC
 			return
 		}
 
-		p.deferred <- func() {
+		p.queueDeferred(func() {
 			msgctx, cancel := context.WithTimeout(context.Background(), p.mcu.settings.Timeout())
 			defer cancel()
 
 			p.updateRequestedSubstream(stream)
 			p.selectStream(msgctx, stream, callback)
-		}
+		}, callback)
 	default:
 		// Return error asynchronously
 		go callback(fmt.Errorf("unsupported message type: %s", data.Type), nil)
