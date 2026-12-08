@@ -2139,7 +2139,14 @@ func cleanFederationUrlPath(p string) string {
 }
 
 func (h *Hub) processFederationSignalingAuth(ctx context.Context, session Session, federation *api.RoomFederationMessage) error {
-	if !h.backend.HasCapabilityFeature(ctx, session.ParsedBackendUrl(), talk.FeatureFederationSignalingAuth) {
+	required, err := h.backend.CheckCapabilityFeature(ctx, session.ParsedBackendUrl(), talk.FeatureFederationSignalingAuth)
+	if err != nil {
+		// Don't connect to arbitrary urls if it can't be checked whether the
+		// backend requires signaling auth for federation.
+		h.logger.Printf("Could not check if federation signaling auth is required for %s: %s", session.ParsedBackendUrl(), err)
+		return api.NewError("federation_unavailable", "Could not check federation signaling auth requirements.")
+	} else if !required {
+		// Older Talk versions don't provide signaling auth for federation.
 		return nil
 	}
 
@@ -2204,6 +2211,23 @@ func (h *Hub) processRoom(sess Session, message *api.ClientMessage) {
 			return
 		}
 
+		// Clients failing to connect to remote servers are throttled to prevent
+		// them from using the server to flood (other) remote servers.
+		var throttle async.ThrottleFunc
+		throttleCtx := log.NewLoggerContext(requestCtx, h.logger)
+		if c := session.GetClient(); c != nil {
+			var err error
+			throttle, err = h.throttler.CheckBruteforce(throttleCtx, c.RemoteAddr(), "FederationConnect")
+			if err == async.ErrBruteforceDetected {
+				session.SendMessage(message.NewErrorServerMessage(TooManyRequests))
+				return
+			} else if err != nil {
+				h.logger.Printf("Error checking for bruteforce: %s", err)
+				session.SendMessage(message.NewWrappedErrorServerMessage(err))
+				return
+			}
+		}
+
 		h.mu.Lock()
 		// The session will join a room, make sure it doesn't expire while connecting.
 		delete(h.anonymousSessions, session)
@@ -2228,6 +2252,9 @@ func (h *Hub) processRoom(sess Session, message *api.ClientMessage) {
 		if client == nil {
 			client, err = NewFederationClient(ctx, h, session, message)
 			created = err == nil
+			if err != nil && throttle != nil {
+				throttle(throttleCtx)
+			}
 		}
 
 		session.roomJoinLock.Lock()
@@ -2249,26 +2276,25 @@ func (h *Hub) processRoom(sess Session, message *api.ClientMessage) {
 				return
 			}
 
+			// Only return the type of error to the client, the actual message could
+			// be used to probe internal networks (e.g. "connection refused" vs.
+			// "i/o timeout"). The full error is logged below.
 			var details any
-			if ce, ok := internal.AsErrorType[*tls.CertificateVerificationError](err); ok {
+			if _, ok := internal.AsErrorType[*tls.CertificateVerificationError](err); ok {
 				details = map[string]string{
-					"code":    "certificate_verification_error",
-					"message": ce.Error(),
+					"code": "certificate_verification_error",
 				}
-			} else if ne, ok := internal.AsErrorType[net.Error](err); ok {
+			} else if _, ok := internal.AsErrorType[net.Error](err); ok {
 				details = map[string]string{
-					"code":    "network_error",
-					"message": ne.Error(),
+					"code": "network_error",
 				}
 			} else if errors.Is(err, websocket.ErrBadHandshake) {
 				details = map[string]string{
-					"code":    "network_error",
-					"message": err.Error(),
+					"code": "network_error",
 				}
-			} else if we, ok := internal.AsErrorType[websocket.HandshakeError](err); ok {
+			} else if _, ok := internal.AsErrorType[websocket.HandshakeError](err); ok {
 				details = map[string]string{
-					"code":    "network_error",
-					"message": we.Error(),
+					"code": "network_error",
 				}
 			}
 

@@ -749,3 +749,64 @@ func TestCapabilitiesExpireIdle(t *testing.T) {
 	}
 	assert.Empty(capabilities.nextInvalidate)
 }
+
+func TestCheckCapabilityFeature(t *testing.T) {
+	t.Parallel()
+	logger := logtest.NewLoggerForTest(t)
+	ctx := log.NewLoggerContext(t.Context(), logger)
+	assert := assert.New(t)
+	url, capabilities := NewCapabilitiesForTest(t)
+
+	ctx, cancel := context.WithTimeout(ctx, testTimeout)
+	defer cancel()
+
+	if found, err := capabilities.CheckCapabilityFeature(ctx, url, "foo"); assert.NoError(err) {
+		assert.True(found)
+	}
+	if found, err := capabilities.CheckCapabilityFeature(ctx, url, "lala"); assert.NoError(err) {
+		assert.False(found)
+	}
+}
+
+func TestCheckCapabilityFeatureErrorResponse(t *testing.T) {
+	t.Parallel()
+	logger := logtest.NewLoggerForTest(t)
+	ctx := log.NewLoggerContext(t.Context(), logger)
+	assert := assert.New(t)
+	url, capabilities := NewCapabilitiesForTestWithCallback(t, func(cr *CapabilitiesResponse, w http.ResponseWriter) error {
+		return errors.New("trigger error")
+	})
+
+	ctx, cancel := context.WithTimeout(ctx, testTimeout)
+	defer cancel()
+
+	found, err := capabilities.CheckCapabilityFeature(ctx, url, "foo")
+	assert.ErrorIs(err, ErrNoCapabilities)
+	assert.False(found)
+
+	assert.False(capabilities.HasCapabilityFeature(ctx, url, "foo"))
+}
+
+func TestCheckCapabilityFeatureUnreachable(t *testing.T) {
+	t.Parallel()
+	logger := logtest.NewLoggerForTest(t)
+	ctx := log.NewLoggerContext(t.Context(), logger)
+	assert := assert.New(t)
+	require := require.New(t)
+	pool, err := pool.NewHttpClientPool(1, false)
+	require.NoError(err)
+	capabilities, err := NewCapabilities("0.0", pool)
+	require.NoError(err)
+
+	server := httptest.NewServer(http.NotFoundHandler())
+	u, err := url.Parse(server.URL)
+	require.NoError(err)
+	server.Close()
+
+	ctx, cancel := context.WithTimeout(ctx, testTimeout)
+	defer cancel()
+
+	found, err := capabilities.CheckCapabilityFeature(ctx, u, "foo")
+	assert.Error(err)
+	assert.False(found)
+}
