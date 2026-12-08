@@ -521,11 +521,10 @@ func (s *ProxySession) OnRemotePublisherDeleted(publisherId api.PublicSessionId)
 	s.subscribersLock.Lock()
 	defer s.subscribersLock.Unlock()
 
-	for id, sub := range s.subscribers {
+	for _, sub := range s.subscribers {
 		if sub.Publisher() == publisherId {
-			delete(s.subscribers, id)
-			delete(s.subscriberIds, sub)
-
+			// The subscriber will be removed from the session and the proxy in
+			// "SubscriberClosed" which also notifies the signaling server.
 			s.logger.Printf("Remote subscriber %s was closed, closing %s subscriber %s", publisherId, sub.StreamType(), sub.Id())
 			go sub.Close(context.Background())
 		}

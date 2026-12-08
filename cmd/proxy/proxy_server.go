@@ -1307,18 +1307,29 @@ func (s *ProxyServer) processCommand(ctx context.Context, client *ProxyClient, s
 				publisherId: publisherId,
 			}
 
+			// Register the controller before creating the publisher, so the remote
+			// connection that might get created while doing so is not closed by
+			// a concurrent request and will be closed if creating fails.
+			s.addRemotePublisher(controller)
+
 			var publisher sfu.RemotePublisher
 			publisher, err = remoteMcu.NewRemotePublisher(subCtx, session, controller, cmd.StreamType)
 			if err != nil {
+				// Also closes the remote connection if it is no longer used.
+				s.removeRemotePublisher(controller)
 				handleCreateError(err)
 				return
+			}
+
+			if publisher.Controller() != controller {
+				// An existing publisher (with its own controller) is used, so the
+				// controller of this request will never be stopped.
+				s.removeRemotePublisher(controller)
 			}
 
 			defer func() {
 				go publisher.Close(context.Background())
 			}()
-
-			s.addRemotePublisher(controller)
 
 			subscriber, err = remoteMcu.NewRemoteSubscriber(subCtx, session, publisher)
 			if err != nil {
@@ -1520,7 +1531,10 @@ func (s *ProxyServer) processCommand(ctx context.Context, client *ProxyClient, s
 			return
 		}
 
-		streams, err := publisher.GetStreams(ctx)
+		streamsCtx, cancel := context.WithTimeout(ctx, s.getMcuTimeout())
+		defer cancel()
+
+		streams, err := publisher.GetStreams(streamsCtx)
 		if err != nil {
 			s.logger.Printf("Could not get streams of publisher %s: %s", publisher.Id(), err)
 			session.sendMessage(message.NewWrappedErrorServerMessage(err))
