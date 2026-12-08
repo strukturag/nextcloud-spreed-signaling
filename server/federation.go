@@ -1045,7 +1045,7 @@ func (c *FederationClient) processMessage(msg *api.ServerMessage) {
 					msg.Event.Message.RoomId = roomId
 				}
 				if msg.Event.Type == "message" && msg.Event.Message != nil {
-					if data, err := msg.Event.Message.GetData(); err == nil {
+					if data, err := msg.Event.Message.GetData(); err == nil && data != nil {
 						if data.Type == "chat" && data.Chat != nil && len(data.Chat.Comment) > 0 {
 							var comment api.StringMap
 							if err := json.Unmarshal(data.Chat.Comment, &comment); err == nil {

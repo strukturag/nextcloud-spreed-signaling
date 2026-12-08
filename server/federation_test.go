@@ -2797,6 +2797,8 @@ func Test_FederationInvalidRemoteMessages(t *testing.T) {
 			`{"type":"event","event":{"target":"roomlist","type":"update"}}`,
 			// Valid message to check that the connection is still working.
 			`{"type":"message","message":{"sender":{"type":"session","sessionid":"other-session-id"},"data":"valid"}}`,
+			// Room message without data is valid and forwarded to the client.
+			`{"type":"event","event":{"target":"room","type":"message","message":{"roomid":"` + remoteRoomId + `"}}}`,
 		} {
 			if !writeRaw(conn, data) {
 				return
@@ -2843,6 +2845,17 @@ func Test_FederationInvalidRemoteMessages(t *testing.T) {
 	require.True(ok)
 	if checkMessageType(t, message, "message") {
 		assert.Equal(`"valid"`, string(message.Message.Data))
+	}
+
+	message, ok = client.RunUntilMessage(ctx)
+	require.True(ok)
+	if checkMessageType(t, message, "event") {
+		assert.Equal("room", message.Event.Target)
+		assert.Equal("message", message.Event.Type)
+		if assert.NotNil(message.Event.Message) {
+			assert.Equal(localRoomId, message.Event.Message.RoomId)
+			assert.Empty(message.Event.Message.Data)
+		}
 	}
 
 	assertNoMoreMessages(t, client)
