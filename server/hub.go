@@ -1906,7 +1906,7 @@ func (h *Hub) processHelloInternal(client ClientWithSession, message *api.Client
 	mac := hmac.New(sha256.New, secret)
 	mac.Write([]byte(rnd)) // nolint
 	check := hex.EncodeToString(mac.Sum(nil))
-	if len(rnd) < minTokenRandomLength || check != message.Hello.Auth.InternalParams.Token {
+	if len(rnd) < minTokenRandomLength || !hmac.Equal([]byte(check), []byte(message.Hello.Auth.InternalParams.Token)) {
 		throttle(ctx)
 		client.SendMessage(message.NewErrorServerMessage(InvalidToken))
 		return
