@@ -1151,6 +1151,89 @@ func Test_FederationLeaveWhileInterruptedNotResumed(t *testing.T) {
 	assertNoMoreMessages(t, s.client2)
 }
 
+func Test_FederationLeaveNotAnswered(t *testing.T) {
+	t.Parallel()
+	assert := assert.New(t)
+	require := require.New(t)
+	ctx, cancel := context.WithTimeout(context.Background(), testTimeout)
+	defer cancel()
+	s := newFederationTestSetup(ctx, t)
+
+	fed := s.joinFederated(t, "join-room-fed")
+	s.client2.RunUntilJoined(ctx, s.hello1.Hello, s.hello2.Hello)
+	remoteSession, ok := s.hub1.GetSessionByPublicId(fed.hello.Load().SessionId).(*ClientSession)
+	require.True(ok)
+	// The remote session doesn't receive a "bye" as the connection is
+	// interrupted.
+	defer remoteSession.Close()
+
+	// The request to leave is not answered as the connection is interrupted and
+	// doesn't reconnect.
+	interruptFederationConnection(t, fed)
+	if message, ok := s.client2.RunUntilMessage(ctx); ok && assert.Equal("event", message.Type, "%+v", message) {
+		assert.Equal("federation_interrupted", message.Event.Type)
+	}
+	s.hub2.federationTimeout.Store(int64(100 * time.Millisecond))
+
+	leaveMsg := &api.ClientMessage{
+		Id:   "leave-room-fed",
+		Type: "room",
+		Room: &api.RoomClientMessage{
+			RoomId: "",
+		},
+	}
+	require.NoError(s.client2.WriteJSON(leaveMsg))
+	if message, ok := s.client2.RunUntilMessage(ctx); ok && assert.Equal("room", message.Type, "%+v", message) {
+		assert.Equal(leaveMsg.Id, message.Id)
+		assert.Empty(message.Room.RoomId)
+	}
+	assert.True(fed.closer.IsClosed())
+	assert.Nil(fed.leaveMessage.Load())
+	assert.Nil(s.session2.GetFederationClient())
+	s.hub2.mu.RLock()
+	_, found := s.hub2.federatedSessions[s.session2]
+	_, clientFound := s.hub2.federationClients[fed]
+	s.hub2.mu.RUnlock()
+	assert.False(found)
+	assert.False(clientFound)
+	assertNoMoreMessages(t, s.client2)
+}
+
+func Test_FederationLeaveAnsweredStopsTimeout(t *testing.T) {
+	t.Parallel()
+	assert := assert.New(t)
+	require := require.New(t)
+	ctx, cancel := context.WithTimeout(context.Background(), testTimeout)
+	defer cancel()
+	s := newFederationTestSetup(ctx, t)
+
+	fed := s.joinFederated(t, "join-room-fed")
+	s.client2.RunUntilJoined(ctx, s.hello1.Hello, s.hello2.Hello)
+	s.hub2.federationTimeout.Store(int64(200 * time.Millisecond))
+
+	leaveMsg := &api.ClientMessage{
+		Id:   "leave-room-fed",
+		Type: "room",
+		Room: &api.RoomClientMessage{
+			RoomId: "",
+		},
+	}
+	require.NoError(s.client2.WriteJSON(leaveMsg))
+	message, ok := s.client2.RunUntilMessage(ctx)
+	for ok && message.Type == "event" {
+		message, ok = s.client2.RunUntilMessage(ctx)
+	}
+	if ok && assert.Equal("room", message.Type, "%+v", message) {
+		assert.Equal(leaveMsg.Id, message.Id)
+		assert.Empty(message.Room.RoomId)
+	}
+	assert.True(fed.closer.IsClosed())
+
+	// The timeout doesn't answer the request again.
+	time.Sleep(400 * time.Millisecond)
+	assertNoMoreMessages(t, s.client2)
+}
+
 func Test_FederationCloseOnSwitchToLocalRoom(t *testing.T) {
 	t.Parallel()
 	assert := assert.New(t)

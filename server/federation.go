@@ -147,6 +147,9 @@ type FederationClient struct {
 	// Request to leave the room, the client is closed once it was answered by
 	// the remote server.
 	leaveMessage atomic.Pointer[api.ClientMessage]
+	// Closes the client if the request to leave the room is not answered.
+	// +checklocks:mu
+	leaveTimer *time.Timer
 	// Join of another room on the same remote server that was not answered yet.
 	pendingJoin atomic.Pointer[federationPendingJoin]
 
@@ -387,7 +390,26 @@ func (c *FederationClient) Leave(message *api.ClientMessage) error {
 		return err
 	}
 
+	// The session is no longer connected to the client, so it would never be
+	// closed if the remote server doesn't answer the request.
+	if c.leaveTimer != nil {
+		c.leaveTimer.Stop()
+	}
+	c.leaveTimer = time.AfterFunc(c.hub.getFederationTimeout(), func() {
+		c.leaveTimedOut(message)
+	})
 	return nil
+}
+
+func (c *FederationClient) leaveTimedOut(message *api.ClientMessage) {
+	if !c.leaveMessage.CompareAndSwap(message, nil) {
+		// The request was answered in the meantime.
+		return
+	}
+
+	c.logger.Printf("Request to leave room on federation server %s for %s was not answered, closing", c.URL(), c.session.PublicId())
+	c.Close()
+	c.session.notifyFederationLeft(message)
 }
 
 func (c *FederationClient) Close() {
@@ -397,6 +419,10 @@ func (c *FederationClient) Close() {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 
+	if c.leaveTimer != nil {
+		c.leaveTimer.Stop()
+		c.leaveTimer = nil
+	}
 	c.closeConnection(true)
 }
 
@@ -1033,7 +1059,7 @@ func (c *FederationClient) processMessage(msg *api.ServerMessage) {
 					for idx, j := range msg.Event.Leave {
 						if j == remoteSessionId {
 							msg.Event.Leave[idx] = localSessionId
-							if c.leaveMessage.Load() != nil {
+							if c.leaveMessage.Swap(nil) != nil {
 								doClose = true
 							}
 							break
@@ -1146,7 +1172,8 @@ func (c *FederationClient) processMessage(msg *api.ServerMessage) {
 			roomId, remoteRoomId = c.setJoinedRoom(message)
 		}
 
-		if msg.Room.RoomId == "" && c.leaveMessage.Load() != nil {
+		// Swap to prevent the leave timeout from also answering the request.
+		if msg.Room.RoomId == "" && c.leaveMessage.Swap(nil) != nil {
 			doClose = true
 			if !c.session.isWithoutRoom() {
 				// The session joined another room after it left the room (e.g. if the
