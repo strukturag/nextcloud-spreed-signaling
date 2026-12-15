@@ -74,6 +74,24 @@ var (
 	ErrMediaReleased = errors.New("media of session released") // +checklocksignore: Global readonly variable.
 )
 
+const (
+	// maxTrackedSessionsSize is the (approximate) maximum memory a session may
+	// use to track other sessions for filtering duplicate / outdated events.
+	// This limits the memory a (remote federated) server could make a session
+	// use by sending events for random session ids.
+	maxTrackedSessionsSize = 2 * 1024 * 1024
+	// trackedSessionEntryOverhead is the approximate overhead of a map entry
+	// that tracks another session.
+	trackedSessionEntryOverhead = 64
+	// membershipTimeMaxAge is the age after which membership times of other
+	// sessions may be removed if too many sessions are tracked. Outdated events
+	// are only expected for a short time after a session joined / left.
+	membershipTimeMaxAge = 5 * time.Minute
+	// membershipTimesPruneInterval is the minimum interval between pruning
+	// old membership times.
+	membershipTimesPruneInterval = 10 * time.Second
+)
+
 type pendingRoomRequest struct {
 	cancel context.CancelCauseFunc
 	join   roomJoin
@@ -182,6 +200,16 @@ type ClientSession struct {
 	// to, so their send times can be compared to detect outdated events.
 	// +checklocks:filterDuplicateLock
 	membershipTimes map[api.PublicSessionId]time.Time
+	// Approximate memory used by the entries of "seenJoinedEvents", "seenFlags"
+	// and "membershipTimes".
+	// +checklocks:filterDuplicateLock
+	trackedSessionsSize int
+	// Set if events of other sessions could not be tracked because too many
+	// sessions were tracked already.
+	// +checklocks:filterDuplicateLock
+	trackedSessionsOverflow bool
+	// +checklocks:filterDuplicateLock
+	lastMembershipTimesPrune time.Time
 
 	responseHandlersLock sync.Mutex
 	// +checklocks:responseHandlersLock
@@ -418,6 +446,9 @@ func (s *ClientSession) onRoomSet(hasRoom bool, joinTime time.Time) {
 	s.seenJoinedEvents = nil
 	s.seenFlags = nil
 	s.membershipTimes = nil
+	s.trackedSessionsSize = 0
+	s.trackedSessionsOverflow = false
+	s.lastMembershipTimesPrune = time.Time{}
 }
 
 func (s *ClientSession) GetFederationClient() *FederationClient {
@@ -1770,6 +1801,55 @@ func (s *ClientSession) isOutdatedMembershipEvent(sessionId api.PublicSessionId,
 	return sendTime.Before(last)
 }
 
+func getTrackedSessionSize(sessionId api.PublicSessionId) int {
+	return len(sessionId) + trackedSessionEntryOverhead
+}
+
+// reserveTrackedSession checks if another session can be tracked and reserves
+// the memory for it. Returns "false" if too many sessions are tracked already.
+//
+// +checklocks:s.filterDuplicateLock
+func (s *ClientSession) reserveTrackedSession(sessionId api.PublicSessionId) bool {
+	size := getTrackedSessionSize(sessionId)
+	if s.trackedSessionsSize+size > maxTrackedSessionsSize {
+		s.pruneMembershipTimes(time.Now())
+		if s.trackedSessionsSize+size > maxTrackedSessionsSize {
+			if !s.trackedSessionsOverflow {
+				s.logger.Printf("Session %s is tracking too many sessions, no longer filtering events of new sessions", s.publicId)
+				s.trackedSessionsOverflow = true
+			}
+			return false
+		}
+	}
+
+	s.trackedSessionsSize += size
+	return true
+}
+
+// +checklocks:s.filterDuplicateLock
+func (s *ClientSession) releaseTrackedSession(sessionId api.PublicSessionId) {
+	s.trackedSessionsSize -= getTrackedSessionSize(sessionId)
+}
+
+// pruneMembershipTimes removes old membership times to make room for tracking
+// new sessions.
+//
+// +checklocks:s.filterDuplicateLock
+func (s *ClientSession) pruneMembershipTimes(now time.Time) {
+	if now.Sub(s.lastMembershipTimesPrune) < membershipTimesPruneInterval {
+		return
+	}
+
+	s.lastMembershipTimesPrune = now
+	maxTime := now.Add(-membershipTimeMaxAge)
+	for sessionId, t := range s.membershipTimes {
+		if t.Before(maxTime) {
+			delete(s.membershipTimes, sessionId)
+			s.releaseTrackedSession(sessionId)
+		}
+	}
+}
+
 // +checklocks:s.filterDuplicateLock
 func (s *ClientSession) updateMembershipTime(sessionId api.PublicSessionId, sendTime time.Time) {
 	if sendTime.IsZero() {
@@ -1777,6 +1857,10 @@ func (s *ClientSession) updateMembershipTime(sessionId api.PublicSessionId, send
 	}
 
 	if last, found := s.membershipTimes[sessionId]; !found || sendTime.After(last) {
+		if !found && !s.reserveTrackedSession(sessionId) {
+			return
+		}
+
 		if s.membershipTimes == nil {
 			s.membershipTimes = make(map[api.PublicSessionId]time.Time)
 		}
@@ -1797,13 +1881,22 @@ func (s *ClientSession) filterLeave(entries []api.PublicSessionId, sendTime time
 		}
 
 		s.updateMembershipTime(e, sendTime)
-		delete(s.seenFlags, e)
+		if _, found := s.seenFlags[e]; found {
+			delete(s.seenFlags, e)
+			s.releaseTrackedSession(e)
+		}
 		if !s.seenJoinedEvents[e] {
-			unknown = append(unknown, e)
+			if s.trackedSessionsOverflow {
+				// The join event might not have been tracked.
+				result = append(result, e)
+			} else {
+				unknown = append(unknown, e)
+			}
 			continue
 		}
 
 		delete(s.seenJoinedEvents, e)
+		s.releaseTrackedSession(e)
 		result = append(result, e)
 	}
 	if len(unknown) > 0 {
@@ -1836,10 +1929,12 @@ func (s *ClientSession) filterDuplicateJoin(entries []api.EventServerMessageSess
 			continue
 		}
 
-		if s.seenJoinedEvents == nil {
-			s.seenJoinedEvents = make(map[api.PublicSessionId]bool)
+		if s.reserveTrackedSession(e.SessionId) {
+			if s.seenJoinedEvents == nil {
+				s.seenJoinedEvents = make(map[api.PublicSessionId]bool)
+			}
+			s.seenJoinedEvents[e.SessionId] = true
 		}
-		s.seenJoinedEvents[e.SessionId] = true
 		result = append(result, e)
 	}
 	return result
@@ -1856,9 +1951,12 @@ func (s *ClientSession) filterDuplicateFlags(message *api.RoomFlagsServerMessage
 	// Due to the asynchronous events, a session might received a "flags" event
 	// for the same (other) session twice, so filter these out on a per-session
 	// level.
-	if prev, found := s.seenFlags[message.SessionId]; found && prev == message.Flags {
+	prev, found := s.seenFlags[message.SessionId]
+	if found && prev == message.Flags {
 		s.logger.Printf("Session %s got duplicate flags event for %s, ignoring", s.publicId, message.SessionId)
 		return true
+	} else if !found && !s.reserveTrackedSession(message.SessionId) {
+		return false
 	}
 
 	if s.seenFlags == nil {
