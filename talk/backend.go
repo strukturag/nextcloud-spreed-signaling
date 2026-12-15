@@ -191,18 +191,27 @@ func (b *Backend) IsUrlAllowed(u *url.URL) bool {
 }
 
 func (b *Backend) HasUrl(url string) bool {
+	return b.matchUrl(url) >= 0
+}
+
+// matchUrl returns the length of the longest configured url that is a prefix
+// of the given url, or -1 if the url doesn't belong to the backend. The result
+// is used to select the most specific backend if urls of multiple backends
+// overlap (e.g. "https://domain.invalid/" and "https://domain.invalid/b/").
+func (b *Backend) matchUrl(url string) int {
 	if b.IsCompat() {
 		// Old-style configuration, only hosts are configured.
-		return true
+		return 0
 	}
 
+	result := -1
 	for _, u := range b.urls {
-		if strings.HasPrefix(url, u) {
-			return true
+		if len(u) > result && strings.HasPrefix(url, u) {
+			result = len(u)
 		}
 	}
 
-	return false
+	return result
 }
 
 func (b *Backend) Urls() []string {

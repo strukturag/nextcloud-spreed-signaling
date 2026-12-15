@@ -7887,3 +7887,56 @@ func TestClusteredUnknownRoomSessionIdNotFound(t *testing.T) {
 		assert.ErrorIs(err, grpc.ErrNoSuchRoomSession)
 	}
 }
+
+func TestHub_IsBackendUrlNested(t *testing.T) {
+	t.Parallel()
+	require := require.New(t)
+	assert := assert.New(t)
+
+	hub, _, _, server := CreateHubForTestWithConfig(t, func(server *httptest.Server) (*goconf.ConfigFile, error) {
+		config, err := getTestConfig(server)
+		if err != nil {
+			return nil, err
+		}
+
+		config.RemoveOption("backend", "allowed")
+		config.RemoveOption("backend", "secret")
+		config.AddOption("backend", "backends", "outer, inner")
+
+		config.AddOption("outer", "url", server.URL+"/")
+		config.AddOption("outer", "secret", string(testBackendSecret)+"-outer")
+
+		config.AddOption("inner", "url", server.URL+"/inner/")
+		config.AddOption("inner", "secret", string(testBackendSecret)+"-inner")
+		return config, nil
+	})
+
+	parseUrl := func(s string) *url.URL {
+		u, err := url.Parse(s)
+		require.NoError(err)
+		return u
+	}
+
+	outer := hub.backend.GetBackend(parseUrl(server.URL + "/"))
+	require.NotNil(outer)
+	require.Equal("outer", outer.Id())
+	inner := hub.backend.GetBackend(parseUrl(server.URL + "/inner/"))
+	require.NotNil(inner)
+	require.Equal("inner", inner.Id())
+
+	// The urls of the inner backend are also prefixed by the url of the outer
+	// backend, but must only match the inner backend.
+	assert.True(outer.HasUrl(server.URL + "/inner/"))
+	assert.False(hub.isBackendUrl(outer, server.URL+"/inner/"))
+	assert.False(hub.isBackendUrl(outer, server.URL+"/inner/sub/"))
+	assert.True(hub.isBackendUrl(inner, server.URL+"/inner/"))
+	assert.True(hub.isBackendUrl(inner, server.URL+"/inner/sub/"))
+
+	assert.True(hub.isBackendUrl(outer, server.URL+"/"))
+	assert.True(hub.isBackendUrl(outer, server.URL+"/other/"))
+	assert.False(hub.isBackendUrl(inner, server.URL+"/other/"))
+
+	assert.False(hub.isBackendUrl(outer, ""))
+	assert.False(hub.isBackendUrl(nil, server.URL+"/"))
+	assert.False(hub.isBackendUrl(outer, "https://other.invalid/"))
+}

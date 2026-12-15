@@ -865,3 +865,81 @@ func TestBackendConfiguration_EtcdChangeUrls(t *testing.T) {
 	storage.mu.RUnlock()
 	assert.False(found, "Should have removed host information")
 }
+
+func TestBackendConfiguration_NestedUrls(t *testing.T) {
+	t.Parallel()
+
+	for _, backends := range []string{"outer, inner", "inner, outer"} {
+		t.Run(backends, func(t *testing.T) {
+			t.Parallel()
+			logger := logtest.NewLoggerForTest(t)
+			require := require.New(t)
+			assert := assert.New(t)
+
+			config := goconf.NewConfigFile()
+			config.AddOption("backend", "backends", backends)
+			config.AddOption("backend", "allowall", "false")
+			config.AddOption("outer", "url", "https://domain.invalid/")
+			config.AddOption("outer", "secret", string(testBackendSecret)+"-outer")
+			config.AddOption("inner", "url", "https://domain.invalid/inner/")
+			config.AddOption("inner", "secret", string(testBackendSecret)+"-inner")
+			cfg, err := NewBackendConfigurationWithStats(logger, config, nil, &mockBackendStats{})
+			require.NoError(err)
+			defer cfg.Close()
+
+			for u, expected := range map[string]string{
+				"https://domain.invalid":                "outer",
+				"https://domain.invalid/":               "outer",
+				"https://domain.invalid/other/":         "outer",
+				"https://domain.invalid/innerfoo/":      "outer",
+				"https://domain.invalid/inner":          "inner",
+				"https://domain.invalid/inner/":         "inner",
+				"https://domain.invalid/inner/sub/":     "inner",
+				"https://domain.invalid/inner/../inner": "inner",
+			} {
+				if backend := cfg.GetBackend(mustParse(u)); assert.NotNil(backend, "no backend for %s", u) {
+					assert.Equal(expected, backend.Id(), "wrong backend for %s", u)
+				}
+			}
+		})
+	}
+}
+
+func TestBackendConfiguration_EtcdNestedUrls(t *testing.T) {
+	t.Parallel()
+
+	logger := logtest.NewLoggerForTest(t)
+	require := require.New(t)
+	assert := assert.New(t)
+	embedEtcd, client := etcdtest.NewClientForTest(t)
+
+	// The outer backend is added first, the inner backend must still be
+	// returned for its urls.
+	embedEtcd.SetValue("/backends/1_outer", []byte("{\"url\":\"https://domain.invalid/\",\"secret\":\""+string(testBackendSecret)+"-outer\"}"))
+	embedEtcd.SetValue("/backends/2_inner", []byte("{\"url\":\"https://domain.invalid/inner/\",\"secret\":\""+string(testBackendSecret)+"-inner\"}"))
+
+	config := goconf.NewConfigFile()
+	config.AddOption("backend", "backendtype", "etcd")
+	config.AddOption("backend", "backendprefix", "/backends")
+
+	cfg, err := NewBackendConfigurationWithStats(logger, config, client, &mockBackendStats{})
+	require.NoError(err)
+	defer cfg.Close()
+
+	storage := cfg.storage.(*backendStorageEtcd)
+	ctx, cancel := context.WithTimeout(context.Background(), testTimeout)
+	defer cancel()
+
+	require.NoError(storage.WaitForInitialized(ctx))
+	require.Len(cfg.GetBackends(), 2)
+
+	if backend := cfg.GetBackend(mustParse("https://domain.invalid/other/")); assert.NotNil(backend) {
+		assert.Equal("/backends/1_outer", backend.Id())
+	}
+	if backend := cfg.GetBackend(mustParse("https://domain.invalid/inner/")); assert.NotNil(backend) {
+		assert.Equal("/backends/2_inner", backend.Id())
+	}
+	if backend := cfg.GetBackend(mustParse("https://domain.invalid/inner/sub/")); assert.NotNil(backend) {
+		assert.Equal("/backends/2_inner", backend.Id())
+	}
+}

@@ -83,10 +83,14 @@ func (s *backendStorageCommon) GetBackends() []*Backend {
 	return result
 }
 
+// getBackendLocked returns the backend with the longest configured url that
+// matches the given url. This ensures that urls below the url of a different
+// backend (e.g. "https://domain.invalid/b/" and "https://domain.invalid/") are
+// always resolved to the most specific backend, independent of the order in
+// which they were configured.
+//
+// +checklocksread:s.mu
 func (s *backendStorageCommon) getBackendLocked(u *url.URL) *Backend {
-	s.mu.RLock()
-	defer s.mu.RUnlock()
-
 	entries, found := s.backends[u.Host]
 	if !found {
 		return nil
@@ -96,17 +100,21 @@ func (s *backendStorageCommon) getBackendLocked(u *url.URL) *Backend {
 	if url[len(url)-1] != '/' {
 		url += "/"
 	}
+
+	var result *Backend
+	resultLen := -1
 	for _, entry := range entries {
 		if !entry.IsUrlAllowed(u) {
 			continue
 		}
 
-		if entry.HasUrl(url) {
-			return entry
+		if l := entry.matchUrl(url); l > resultLen {
+			result = entry
+			resultLen = l
 		}
 	}
 
-	return nil
+	return result
 }
 
 type BackendConfiguration struct {
