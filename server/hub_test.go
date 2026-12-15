@@ -7292,7 +7292,7 @@ func DoTestSwitchToOne(t *testing.T, details api.StringMap) {
 				})
 				require.NoError(err)
 			} else {
-				sessions, err = json.Marshal([]api.RoomSessionId{
+				sessions, err = json.Marshal([]api.RoomSessionId{ // nolint
 					roomSessionId1,
 				})
 				require.NoError(err)
@@ -7397,7 +7397,7 @@ func DoTestSwitchToMultiple(t *testing.T, details1 api.StringMap, details2 api.S
 				})
 				require.NoError(err)
 			} else {
-				sessions, err = json.Marshal([]api.RoomSessionId{
+				sessions, err = json.Marshal([]api.RoomSessionId{ // nolint
 					roomSessionId1,
 					roomSessionId2,
 				})
