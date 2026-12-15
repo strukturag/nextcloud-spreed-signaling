@@ -232,13 +232,14 @@ func (c *Client) LookupResumeId(ctx context.Context, resumeId api.PrivateSession
 	return response, nil
 }
 
-func (c *Client) LookupSessionId(ctx context.Context, roomSessionId api.RoomSessionId, disconnectReason string) (api.PublicSessionId, error) {
+func (c *Client) LookupSessionId(ctx context.Context, roomSessionId api.RoomSessionId, backendUrls []string, disconnectReason string) (api.PublicSessionId, error) {
 	statsGrpcClientCalls.WithLabelValues("LookupSessionId").Inc()
 	// TODO: Remove debug logging
 	c.logger.Printf("Lookup room session %s on %s", roomSessionId, c.Target())
 	response, err := c.impl.LookupSessionId(ctx, &LookupSessionIdRequest{
 		RoomSessionId:    string(roomSessionId),
 		DisconnectReason: disconnectReason,
+		BackendUrls:      backendUrls,
 	}, grpc.WaitForReady(true))
 	if s, ok := status.FromError(err); ok && s.Code() == codes.NotFound {
 		return "", ErrNoSuchRoomSession

@@ -389,8 +389,8 @@ func (h *testServerHub) GetSessionIdByResumeId(resumeId api.PrivateSessionId) ap
 	return ""
 }
 
-func (h *testServerHub) GetSessionIdByRoomSessionId(ctx context.Context, roomSessionId api.RoomSessionId, wait bool) (api.PublicSessionId, error) {
-	if roomSessionId == testRoomSessionId {
+func (h *testServerHub) GetSessionIdByRoomSessionId(ctx context.Context, backend *talk.Backend, roomSessionId api.RoomSessionId, wait bool) (api.PublicSessionId, error) {
+	if roomSessionId == testRoomSessionId && backend == h.backend {
 		return testSessionId, nil
 	}
 
@@ -557,13 +557,21 @@ func TestServer_LookupSessionId(t *testing.T) {
 	require.NoError(clients.WaitForInitialized(ctx))
 
 	for _, client := range clients.GetClients() {
-		sessionId, err := client.LookupSessionId(ctx, "", "")
+		backendUrls := []string{testBackendUrl}
+		sessionId, err := client.LookupSessionId(ctx, "", backendUrls, "")
 		assert.ErrorIs(err, ErrNoSuchRoomSession, "expected unknown room session id, got %s", sessionId)
 
-		sessionId, err = client.LookupSessionId(ctx, testRoomSessionId+"1", "")
+		sessionId, err = client.LookupSessionId(ctx, testRoomSessionId+"1", backendUrls, "")
 		assert.ErrorIs(err, ErrNoSuchRoomSession, "expected unknown room session id, got %s", sessionId)
 
-		if sessionId, err := client.LookupSessionId(ctx, testRoomSessionId, "test-reason"); assert.NoError(err) {
+		// Room session ids are only valid for the backend they belong to.
+		sessionId, err = client.LookupSessionId(ctx, testRoomSessionId, []string{testBackendUrl + "1"}, "test-reason")
+		assert.ErrorIs(err, ErrNoSuchRoomSession, "expected unknown backend, got %s", sessionId)
+
+		sessionId, err = client.LookupSessionId(ctx, testRoomSessionId, nil, "test-reason")
+		assert.ErrorIs(err, ErrNoSuchRoomSession, "expected unknown compat backend, got %s", sessionId)
+
+		if sessionId, err := client.LookupSessionId(ctx, testRoomSessionId, []string{testBackendUrl + "1", testBackendUrl}, "test-reason"); assert.NoError(err) {
 			assert.EqualValues(testSessionId, sessionId)
 		}
 	}

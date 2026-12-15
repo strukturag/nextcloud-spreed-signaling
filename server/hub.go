@@ -877,12 +877,12 @@ func (h *Hub) GetSessionIdByResumeId(resumeId api.PrivateSessionId) api.PublicSe
 	return session.PublicId()
 }
 
-func (h *Hub) GetSessionIdByRoomSessionId(ctx context.Context, roomSessionId api.RoomSessionId, wait bool) (api.PublicSessionId, error) {
+func (h *Hub) GetSessionIdByRoomSessionId(ctx context.Context, backend *talk.Backend, roomSessionId api.RoomSessionId, wait bool) (api.PublicSessionId, error) {
 	if wait {
-		return h.roomSessions.WaitForSessionId(ctx, roomSessionId)
+		return h.roomSessions.WaitForSessionId(ctx, backend, roomSessionId)
 	}
 
-	return h.roomSessions.GetSessionId(roomSessionId)
+	return h.roomSessions.GetSessionId(backend, roomSessionId)
 }
 
 func isSameBackend(a *talk.Backend, b *talk.Backend) bool {
@@ -1953,7 +1953,7 @@ func (h *Hub) processHelloInternal(client ClientWithSession, message *api.Client
 }
 
 func (h *Hub) disconnectByRoomSessionId(ctx context.Context, roomSessionId api.RoomSessionId, backend *talk.Backend) {
-	sessionId, err := h.roomSessions.LookupSessionId(ctx, roomSessionId, "room_session_reconnected")
+	sessionId, err := h.roomSessions.LookupSessionId(ctx, backend, roomSessionId, "room_session_reconnected")
 	if errors.Is(err, ErrNoSuchRoomSession) {
 		return
 	} else if err != nil {
@@ -2392,7 +2392,7 @@ func (h *Hub) processRoom(sess Session, message *api.ClientMessage) {
 		if message.Room.SessionId != "" {
 			// Talk might send requests for the room session id while processing the
 			// join, so lookups wait until the join has finished.
-			defer h.roomSessions.StartJoin(roomSessionId)()
+			defer h.roomSessions.StartJoin(session.Backend(), roomSessionId)()
 		}
 		request := talk.NewBackendClientRoomRequest(roomId, session.UserId(), roomSessionId)
 		request.Room.UpdateFromSession(session)
