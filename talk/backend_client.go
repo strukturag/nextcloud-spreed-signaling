@@ -22,6 +22,7 @@
 package talk
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -44,7 +45,42 @@ var (
 
 	ErrIncompleteResponse = errors.New("incomplete OCS response")
 	ErrThrottledResponse  = errors.New("throttled OCS response")
+	ErrResponseTooLarge   = errors.New("response too large")
 )
+
+const (
+	// maxBackendResponseSize is the maximum size of a response body received
+	// from a backend (e.g. for signaling or capabilities requests).
+	maxBackendResponseSize = 1024 * 1024
+
+	// maxLoggedBodySize is the maximum number of bytes of a body to include in
+	// log messages.
+	maxLoggedBodySize = 1024
+)
+
+// readResponseBody reads the body of the given response, ErrResponseTooLarge
+// is returned if the body is larger than maxBackendResponseSize.
+func readResponseBody(buffers *pool.BufferPool, resp *http.Response) (*bytes.Buffer, error) {
+	if resp.ContentLength > maxBackendResponseSize {
+		return nil, ErrResponseTooLarge
+	}
+
+	body, err := buffers.ReadAllLimit(resp.Body, maxBackendResponseSize)
+	if errors.Is(err, pool.ErrBodyTooLarge) {
+		return nil, ErrResponseTooLarge
+	}
+
+	return body, err
+}
+
+// bodyForLog returns the given data, shortened to be included in log messages.
+func bodyForLog(data []byte) string {
+	if len(data) <= maxLoggedBodySize {
+		return string(data)
+	}
+
+	return fmt.Sprintf("%s... (%d bytes total)", string(data[:maxLoggedBodySize]), len(data))
+}
 
 func init() {
 	RegisterBackendClientStats()
@@ -252,8 +288,12 @@ func (b *BackendClient) PerformJSONRequest(ctx context.Context, u *url.URL, requ
 		return ErrUnsupportedContentType
 	}
 
-	body, err := b.buffers.ReadAll(resp.Body)
-	if err != nil {
+	body, err := readResponseBody(&b.buffers, resp)
+	if errors.Is(err, ErrResponseTooLarge) {
+		logger.Printf("Response body from %s for %s is too large", req.URL, data.String())
+		statsBackendClientError.WithLabelValues(backend.Id(), "body_too_large").Inc()
+		return err
+	} else if err != nil {
 		logger.Printf("Could not read response body from %s for %s: %s", req.URL, data.String(), err)
 		statsBackendClientError.WithLabelValues(backend.Id(), "error_reading_body").Inc()
 		return err
@@ -272,29 +312,29 @@ func (b *BackendClient) PerformJSONRequest(ctx context.Context, u *url.URL, requ
 		// }
 		var ocs OcsResponse
 		if err := json.Unmarshal(body.Bytes(), &ocs); err != nil {
-			logger.Printf("Could not decode OCS response %s from %s: %s", body.String(), req.URL, err)
+			logger.Printf("Could not decode OCS response %s from %s: %s", bodyForLog(body.Bytes()), req.URL, err)
 			statsBackendClientError.WithLabelValues(backend.Id(), "error_decoding_ocs").Inc()
 			return err
 		} else if ocs.Ocs == nil || len(ocs.Ocs.Data) == 0 {
-			logger.Printf("Incomplete OCS response %s from %s", body.String(), req.URL)
+			logger.Printf("Incomplete OCS response %s from %s", bodyForLog(body.Bytes()), req.URL)
 			statsBackendClientError.WithLabelValues(backend.Id(), "error_incomplete_ocs").Inc()
 			return ErrIncompleteResponse
 		}
 
 		switch ocs.Ocs.Meta.StatusCode {
 		case http.StatusTooManyRequests:
-			logger.Printf("Throttled OCS response %s from %s", body.String(), req.URL)
+			logger.Printf("Throttled OCS response %s from %s", bodyForLog(body.Bytes()), req.URL)
 			statsBackendClientError.WithLabelValues(backend.Id(), "throttled").Inc()
 			return ErrThrottledResponse
 		}
 
 		if err := json.Unmarshal(ocs.Ocs.Data, response); err != nil {
-			logger.Printf("Could not decode OCS response body %s from %s: %s", string(ocs.Ocs.Data), req.URL, err)
+			logger.Printf("Could not decode OCS response body %s from %s: %s", bodyForLog(ocs.Ocs.Data), req.URL, err)
 			statsBackendClientError.WithLabelValues(backend.Id(), "error_decoding_ocs_data").Inc()
 			return err
 		}
 	} else if err := json.Unmarshal(body.Bytes(), response); err != nil {
-		logger.Printf("Could not decode response body %s from %s: %s", body.String(), req.URL, err)
+		logger.Printf("Could not decode response body %s from %s: %s", bodyForLog(body.Bytes()), req.URL, err)
 		statsBackendClientError.WithLabelValues(backend.Id(), "error_decoding_body").Inc()
 		return err
 	}

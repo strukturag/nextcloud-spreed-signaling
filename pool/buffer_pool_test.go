@@ -139,3 +139,31 @@ func TestBufferPoolMarshalAsJSONError(t *testing.T) {
 	assert.ErrorIs(err, errTest)
 	assert.Nil(buf2)
 }
+
+func TestBufferPoolReadAllLimit(t *testing.T) {
+	t.Parallel()
+
+	require := require.New(t)
+	assert := assert.New(t)
+
+	var pool BufferPool
+
+	s := "Hello world!"
+	if buf, err := pool.ReadAllLimit(bytes.NewBufferString(s), int64(len(s))); assert.NoError(err) {
+		assert.Equal(s, buf.String())
+		pool.Put(buf)
+	}
+
+	if buf, err := pool.ReadAllLimit(bytes.NewBufferString(s), int64(len(s)+1)); assert.NoError(err) {
+		assert.Equal(s, buf.String())
+		pool.Put(buf)
+	}
+
+	buf, err := pool.ReadAllLimit(bytes.NewBufferString(s), int64(len(s)-1))
+	require.ErrorIs(err, ErrBodyTooLarge)
+	assert.Nil(buf)
+
+	buf, err = pool.ReadAllLimit(&errorReader{}, 100)
+	require.ErrorIs(err, errTest)
+	assert.Nil(buf)
+}

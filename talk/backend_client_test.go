@@ -22,11 +22,14 @@
 package talk
 
 import (
+	"bytes"
 	"encoding/json"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"strconv"
 	"strings"
 	"testing"
 
@@ -272,4 +275,97 @@ func TestBackendClientReloadSkipVerify(t *testing.T) {
 	config.RemoveOption("backend", "skipverify")
 	client.Reload(config)
 	assert.Error(client.PerformJSONRequest(ctx, u, request, &response))
+}
+
+func TestBackendClientResponseSize(t *testing.T) {
+	t.Parallel()
+
+	writeResponse := func(t *testing.T, w http.ResponseWriter, size int, chunked bool) {
+		data, err := json.Marshal(OcsResponse{
+			Ocs: &OcsBody{
+				Meta: OcsMeta{
+					Status:     "OK",
+					StatusCode: http.StatusOK,
+					Message:    "OK",
+				},
+				Data: []byte(`{"foo":"bar"}`),
+			},
+		})
+		require.NoError(t, err)
+		require.LessOrEqual(t, len(data), size)
+		// Trailing whitespace is valid JSON.
+		data = append(data, bytes.Repeat([]byte(" "), size-len(data))...)
+
+		w.Header().Set("Content-Type", "application/json")
+		if !chunked {
+			w.Header().Set("Content-Length", strconv.Itoa(len(data)))
+		}
+		w.WriteHeader(http.StatusOK)
+		if chunked {
+			// Flush headers without the body, so no Content-Length is sent.
+			w.(http.Flusher).Flush()
+		}
+		// Writing could fail if the client stops reading a too large body.
+		w.Write(data) // nolint
+	}
+
+	for _, tc := range []struct {
+		name    string
+		size    int
+		chunked bool
+		err     error
+	}{
+		{"maximum", maxBackendResponseSize, false, nil},
+		{"maximum chunked", maxBackendResponseSize, true, nil},
+		{"too large", maxBackendResponseSize + 1, false, ErrResponseTooLarge},
+		{"too large chunked", maxBackendResponseSize + 1, true, ErrResponseTooLarge},
+		{"huge chunked", 16 * maxBackendResponseSize, true, ErrResponseTooLarge},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			logger := logtest.NewLoggerForTest(t)
+			ctx := log.NewLoggerContext(t.Context(), logger)
+			require := require.New(t)
+			assert := assert.New(t)
+
+			r := mux.NewRouter()
+			r.HandleFunc("/ocs/v2.php/one", func(w http.ResponseWriter, r *http.Request) {
+				writeResponse(t, w, tc.size, tc.chunked)
+			})
+			server := httptest.NewServer(r)
+			defer server.Close()
+
+			u, err := url.Parse(server.URL + "/ocs/v2.php/one")
+			require.NoError(err)
+
+			config := goconf.NewConfigFile()
+			config.AddOption("backend", "allowed", u.Host)
+			config.AddOption("backend", "secret", string(testBackendSecret))
+			if u.Scheme == "http" {
+				config.AddOption("backend", "allowhttp", "true")
+			}
+			client, err := NewBackendClient(ctx, config, 1, "0.0", nil)
+			require.NoError(err)
+
+			var response map[string]string
+			err = client.PerformJSONRequest(ctx, u, map[string]string{"foo": "bar"}, &response)
+			if tc.err != nil {
+				assert.ErrorIs(err, tc.err)
+			} else if assert.NoError(err) {
+				assert.Equal(map[string]string{"foo": "bar"}, response)
+			}
+		})
+	}
+}
+
+func TestBodyForLog(t *testing.T) {
+	t.Parallel()
+	assert := assert.New(t)
+
+	assert.Empty(bodyForLog(nil))
+	short := bytes.Repeat([]byte("a"), maxLoggedBodySize)
+	assert.Equal(string(short), bodyForLog(short))
+
+	long := bytes.Repeat([]byte("a"), maxLoggedBodySize+10)
+	assert.Equal(string(short)+fmt.Sprintf("... (%d bytes total)", len(long)), bodyForLog(long))
 }
