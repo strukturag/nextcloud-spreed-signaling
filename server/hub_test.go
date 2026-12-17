@@ -3146,6 +3146,13 @@ func TestClientTranscriptOnlyFromInternal(t *testing.T) {
 			MustSucceed2(t, client2.JoinRoom, ctx, roomId)
 			WaitForUsersJoined(ctx, t, client1, hello1, client2, hello2)
 
+			session1 := hub1.GetSessionByPublicId(hello1.Hello.SessionId).(*ClientSession)
+			require.NotNil(session1, "Session %s does not exist", hello1.Hello.SessionId)
+			// Client 1 may send control messages, but not transcripts.
+			session1.SetPermissions([]api.Permission{
+				api.PERMISSION_MAY_CONTROL,
+			})
+
 			// Make sure the session subscription events are processed.
 			eventstest.WaitForAsyncEventsFlushed(ctx, t, hub1.events)
 			eventstest.WaitForAsyncEventsFlushed(ctx, t, hub2.events)
@@ -3193,6 +3200,18 @@ func TestClientTranscriptOnlyFromInternal(t *testing.T) {
 				if checkReceiveClientMessage(ctx, t, client2, recipient.Type, hello1.Hello, &payload) {
 					assert.Equal(marker, payload)
 				}
+
+				// Same for control messages.
+				require.NoError(client1.SendControl(recipient, transcript))
+				for _, data := range spoofed {
+					require.NoError(client1.SendControl(recipient, data))
+				}
+				marker = "after-transcript-control-to-" + recipient.Type
+				require.NoError(client1.SendControl(recipient, marker))
+
+				if checkReceiveClientControl(ctx, t, client2, recipient.Type, hello1.Hello, &payload) {
+					assert.Equal(marker, payload)
+				}
 			}
 
 			// Internal clients (i.e. the transcription service) may send transcripts.
@@ -3208,6 +3227,13 @@ func TestClientTranscriptOnlyFromInternal(t *testing.T) {
 
 			var payload api.StringMap
 			if checkReceiveClientMessage(ctx, t, client2, "session", hello3.Hello, &payload) {
+				assert.Equal("transcript", payload["type"])
+				assert.EqualValues(hello2.Hello.SessionId, payload["speakerSessionId"])
+			}
+
+			require.NoError(client3.SendControl(recipients[0], transcript))
+
+			if checkReceiveClientControl(ctx, t, client2, "session", hello3.Hello, &payload) {
 				assert.Equal("transcript", payload["type"])
 				assert.EqualValues(hello2.Hello.SessionId, payload["speakerSessionId"])
 			}
