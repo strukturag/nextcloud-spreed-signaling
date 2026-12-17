@@ -1016,10 +1016,14 @@ func Test_JanusSubscriberClosedDoesntBlock(t *testing.T) {
 		require.Fail("sending messages to closed subscriber blocked")
 	}
 
+	// The event loop might not have noticed the close yet and could process some
+	// of the requests (which fail as the subscriber is no longer connected). This
+	// frees space in the queue for the same number of additional requests, so
+	// the total number of callbacks is the same.
 	for range extra {
 		select {
 		case err := <-errs:
-			assert.ErrorIs(err, ErrTooManyPendingRequests)
+			assert.True(errors.Is(err, ErrTooManyPendingRequests) || errors.Is(err, sfu.ErrNotConnected), "unexpected error %v", err)
 		case <-ctx.Done():
 			require.Fail("callback was not called for rejected message")
 		}
