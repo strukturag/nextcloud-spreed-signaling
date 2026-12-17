@@ -2,6 +2,174 @@
 
 All notable changes to this project will be documented in this file.
 
+## 2.2.1 - 2026-12-17
+
+### Added
+- Validate federated join auth if required by Talk.
+  [#1416](https://github.com/strukturag/nextcloud-spreed-signaling/pull/1416)
+- Keep subscribers on lower simulcast substream for a while after a fallback.
+  [#1427](https://github.com/strukturag/nextcloud-spreed-signaling/pull/1427)
+- Reload more settings files on SIGHUP.
+  [#1432](https://github.com/strukturag/nextcloud-spreed-signaling/pull/1432)
+- docker: Attach SBOMs of the images as attestations when pushing.
+  [#1433](https://github.com/strukturag/nextcloud-spreed-signaling/pull/1433)
+- Support reload for timeouts and other settings
+  [#1434](https://github.com/strukturag/nextcloud-spreed-signaling/pull/1434)
+- Send the offer before trickled candidates when re-joining as subscriber.
+  [#1444](https://github.com/strukturag/nextcloud-spreed-signaling/pull/1444)
+
+### Changed
+- Wait for test clients to finish before leaving test.
+  [#1417](https://github.com/strukturag/nextcloud-spreed-signaling/pull/1417)
+- Wait for dnsmonitor ticker before setting initial hosts.
+  [#1421](https://github.com/strukturag/nextcloud-spreed-signaling/pull/1421)
+- Wait until the backend received the join request before continuing test.
+  [#1431](https://github.com/strukturag/nextcloud-spreed-signaling/pull/1431)
+- Remove old / unmaintained docker compose examples
+  [#1449](https://github.com/strukturag/nextcloud-spreed-signaling/pull/1449)
+- Decouple sending of messages to not block callers
+  [#1445](https://github.com/strukturag/nextcloud-spreed-signaling/pull/1445)
+- Close stalled clients and limit space/count of pending messages.
+  [#1457](https://github.com/strukturag/nextcloud-spreed-signaling/pull/1457)
+- Limit number of entries in capabilities cache.
+  [#1460](https://github.com/strukturag/nextcloud-spreed-signaling/pull/1460)
+- Reject backend room requests without their type-specific object
+  [#1461](https://github.com/strukturag/nextcloud-spreed-signaling/pull/1461)
+- Check is "iss" of auth token belongs to known backend.
+  [#1459](https://github.com/strukturag/nextcloud-spreed-signaling/pull/1459)
+- Ignore duplicate "shutdown-scheduled" in tests.
+  [#1468](https://github.com/strukturag/nextcloud-spreed-signaling/pull/1468)
+- Don't block sender if deferred queue of Janus client is full.
+  [#1466](https://github.com/strukturag/nextcloud-spreed-signaling/pull/1466)
+- Read from federation connection until closed by remote.
+  [#1469](https://github.com/strukturag/nextcloud-spreed-signaling/pull/1469)
+- Cleanup handling of remote proxy clients
+  [#1472](https://github.com/strukturag/nextcloud-spreed-signaling/pull/1472)
+- Silence linter about safe JSON marshaling.
+  [#1488](https://github.com/strukturag/nextcloud-spreed-signaling/pull/1488)
+- Only reset reconnect backoff after federation client has been connected for a while.
+  [#1487](https://github.com/strukturag/nextcloud-spreed-signaling/pull/1487)
+- Limit the size when reading backend responses.
+  [#1490](https://github.com/strukturag/nextcloud-spreed-signaling/pull/1490)
+- Close federation client after timeout if leave is not answered.
+  [#1492](https://github.com/strukturag/nextcloud-spreed-signaling/pull/1492)
+- dependabot: No longer monitor removed docker/janus folder.
+- Limit number of session ids that are tracked.
+  [#1493](https://github.com/strukturag/nextcloud-spreed-signaling/pull/1493)
+- Store room sessions per backend.
+  [#1494](https://github.com/strukturag/nextcloud-spreed-signaling/pull/1494)
+
+### Fixed
+- Only send control messages to users if in the same room as the sender.
+  [#1441](https://github.com/strukturag/nextcloud-spreed-signaling/pull/1441)
+- Only send regular messages to users if in the same room as the sender.
+  [#1452](https://github.com/strukturag/nextcloud-spreed-signaling/pull/1452)
+- Ignore transcript messages from regular clients.
+  [#1453](https://github.com/strukturag/nextcloud-spreed-signaling/pull/1453)
+- Validate messages from remote federation servers.
+  [#1455](https://github.com/strukturag/nextcloud-spreed-signaling/pull/1455)
+- Validate auth URLs and ensure trailing slash in etcd backend urls.
+  [#1456](https://github.com/strukturag/nextcloud-spreed-signaling/pull/1456)
+- Check type key case-insensitive when filtering.
+  [#1458](https://github.com/strukturag/nextcloud-spreed-signaling/pull/1458)
+- Also stop screensharing if all publish permissions are removed.
+  [#1467](https://github.com/strukturag/nextcloud-spreed-signaling/pull/1467)
+- Only allow publishing if session is in a room.
+  [#1471](https://github.com/strukturag/nextcloud-spreed-signaling/pull/1471)
+- Don't connect to remote server if federation capabilities can not be fetched.
+  [#1470](https://github.com/strukturag/nextcloud-spreed-signaling/pull/1470)
+- Various minor fixes
+  [#1473](https://github.com/strukturag/nextcloud-spreed-signaling/pull/1473)
+- Keep previous room session id if already joined.
+  [#1451](https://github.com/strukturag/nextcloud-spreed-signaling/pull/1451)
+- Lookup backend by longest-matching URL.
+  [#1489](https://github.com/strukturag/nextcloud-spreed-signaling/pull/1489)
+- Handle federated room message without data.
+  [#1491](https://github.com/strukturag/nextcloud-spreed-signaling/pull/1491)
+- Only allow transcript in control messages from internal clients.
+  [#1496](https://github.com/strukturag/nextcloud-spreed-signaling/pull/1496)
+- Fix flaky Test_JanusSubscriberClosedDoesntBlock.
+  [#1498](https://github.com/strukturag/nextcloud-spreed-signaling/pull/1498)
+
+### Dependencies
+- Bump docker/login-action from 4.7.0 to 4.8.0
+  [#1409](https://github.com/strukturag/nextcloud-spreed-signaling/pull/1409)
+- Bump markdown from 3.11.2 to 3.11.3 in /docs
+  [#1411](https://github.com/strukturag/nextcloud-spreed-signaling/pull/1411)
+- Bump github/codeql-action from 4.39.2 to 4.39.3
+  [#1412](https://github.com/strukturag/nextcloud-spreed-signaling/pull/1412)
+- Bump golang.org/x/sys from 0.49.0 to 0.50.0
+  [#1413](https://github.com/strukturag/nextcloud-spreed-signaling/pull/1413)
+- Bump github.com/nats-io/jwt/v2 from 2.8.2 to 2.8.3
+  [#1410](https://github.com/strukturag/nextcloud-spreed-signaling/pull/1410)
+- Bump github.com/pion/transport/v5 from 5.1.4 to 5.1.5
+  [#1415](https://github.com/strukturag/nextcloud-spreed-signaling/pull/1415)
+- Bump github.com/klauspost/compress from 1.20.3 to 1.20.4
+  [#1418](https://github.com/strukturag/nextcloud-spreed-signaling/pull/1418)
+- Bump github.com/pion/ice/v4 from 4.4.8 to 4.4.9
+  [#1419](https://github.com/strukturag/nextcloud-spreed-signaling/pull/1419)
+- Bump golang.org/x/text from 0.43.0 to 0.44.0
+  [#1420](https://github.com/strukturag/nextcloud-spreed-signaling/pull/1420)
+- Bump github.com/nats-io/nats.go from 1.55.0 to 1.56.0
+  [#1430](https://github.com/strukturag/nextcloud-spreed-signaling/pull/1430)
+- Bump golang.org/x/net from 0.62.0 to 0.63.0
+  [#1429](https://github.com/strukturag/nextcloud-spreed-signaling/pull/1429)
+- Bump github.com/antithesishq/antithesis-sdk-go from 0.8.0 to 0.9.0
+  [#1423](https://github.com/strukturag/nextcloud-spreed-signaling/pull/1423)
+- Bump github.com/pion/dtls/v3 from 3.1.15 to 3.1.16
+  [#1426](https://github.com/strukturag/nextcloud-spreed-signaling/pull/1426)
+- Bump github.com/nats-io/nats-server/v2 from 2.15.2 to 2.15.3
+  [#1422](https://github.com/strukturag/nextcloud-spreed-signaling/pull/1422)
+- Bump github.com/prometheus/common from 0.73.1 to 0.74.0
+  [#1425](https://github.com/strukturag/nextcloud-spreed-signaling/pull/1425)
+- Bump github.com/grpc-ecosystem/grpc-gateway/v2 from 2.33.0 to 2.34.0 in the grpc-ecosystem group
+  [#1428](https://github.com/strukturag/nextcloud-spreed-signaling/pull/1428)
+- Bump github/codeql-action from 4.39.3 to 4.39.4
+  [#1435](https://github.com/strukturag/nextcloud-spreed-signaling/pull/1435)
+- Bump the etcd group with 5 updates
+  [#1436](https://github.com/strukturag/nextcloud-spreed-signaling/pull/1436)
+- Bump go.opentelemetry.io/auto/sdk from 1.2.1 to 1.2.2 in the opentelemetry group
+  [#1437](https://github.com/strukturag/nextcloud-spreed-signaling/pull/1437)
+- Bump github.com/klauspost/compress from 1.20.4 to 1.20.5
+  [#1438](https://github.com/strukturag/nextcloud-spreed-signaling/pull/1438)
+- Bump github/codeql-action from 4.39.4 to 4.39.5
+  [#1440](https://github.com/strukturag/nextcloud-spreed-signaling/pull/1440)
+- Bump github.com/pion/transport/v5 from 5.1.5 to 5.1.6
+  [#1439](https://github.com/strukturag/nextcloud-spreed-signaling/pull/1439)
+- Bump markdown from 3.11.3 to 3.11.4 in /docs
+  [#1443](https://github.com/strukturag/nextcloud-spreed-signaling/pull/1443)
+- Bump github.com/gorilla/websocket to fix GO-2026-6278
+  [#1450](https://github.com/strukturag/nextcloud-spreed-signaling/pull/1450)
+- Bump github.com/golang-jwt/jwt/v5 from 5.3.1 to 5.4.0
+  [#1447](https://github.com/strukturag/nextcloud-spreed-signaling/pull/1447)
+- Bump github.com/nats-io/nkeys from 0.4.17 to 0.4.18
+  [#1463](https://github.com/strukturag/nextcloud-spreed-signaling/pull/1463)
+- Bump the opentelemetry group with 7 updates
+  [#1462](https://github.com/strukturag/nextcloud-spreed-signaling/pull/1462)
+- Bump github.com/coreos/go-systemd/v22 from 22.7.0 to 22.8.0
+  [#1448](https://github.com/strukturag/nextcloud-spreed-signaling/pull/1448)
+- Bump github.com/pion/ice/v4 from 4.4.9 to 4.4.10
+  [#1464](https://github.com/strukturag/nextcloud-spreed-signaling/pull/1464)
+- Bump github.com/pion/turn/v5 from 5.1.3 to 5.1.4
+  [#1465](https://github.com/strukturag/nextcloud-spreed-signaling/pull/1465)
+- Bump golang.org/x/net from 0.63.0 to 0.65.0
+  [#1480](https://github.com/strukturag/nextcloud-spreed-signaling/pull/1480)
+- Bump go.etcd.io/bbolt from 1.5.0 to 1.5.1 in the etcd group across 1 directory
+  [#1477](https://github.com/strukturag/nextcloud-spreed-signaling/pull/1477)
+- Bump github/codeql-action from 4.39.5 to 4.39.6
+  [#1478](https://github.com/strukturag/nextcloud-spreed-signaling/pull/1478)
+- Bump google.golang.org/grpc from 1.85.0 to 1.86.0
+  [#1485](https://github.com/strukturag/nextcloud-spreed-signaling/pull/1485)
+- Bump the opentelemetry group across 1 directory with 2 updates
+  [#1479](https://github.com/strukturag/nextcloud-spreed-signaling/pull/1479)
+- Bump github.com/klauspost/compress from 1.20.5 to 1.21.0
+  [#1495](https://github.com/strukturag/nextcloud-spreed-signaling/pull/1495)
+- Bump github.com/pion/transport/v5 from 5.1.6 to 5.1.7
+  [#1483](https://github.com/strukturag/nextcloud-spreed-signaling/pull/1483)
+- Bump github/codeql-action from 4.39.6 to 4.39.7
+  [#1497](https://github.com/strukturag/nextcloud-spreed-signaling/pull/1497)
+
+
 ## 2.2.0 - 2026-11-09
 
 ### Added
