@@ -26,6 +26,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"strconv"
 	"sync"
 	"sync/atomic"
@@ -148,6 +149,7 @@ func getPluginStringValue(data janus.PluginData, pluginName string, key string) 
 // TODO(jojo): Lots of error handling still missing.
 
 type clientInterface interface {
+	JanusHandle() *janus.Handle
 	Handle() uint64
 
 	NotifyReconnected()
@@ -292,6 +294,10 @@ type janusSFU struct {
 	// +checklocks:mu
 	publishers map[sfu.StreamId]*janusPublisher
 	// +checklocks:mu
+	reattaching map[sfu.StreamId]*janusPublisher
+	// +checklocks:mu
+	reconnectSession *janus.Session
+	// +checklocks:mu
 	publisherCreated   map[sfu.StreamId]*refcountCond
 	publisherConnected async.Notifier
 	// +checklocks:mu
@@ -329,6 +335,7 @@ func NewJanusSFU(ctx context.Context, url string, config *goconf.ConfigFile) (sf
 		clients:   make(map[uint64]clientInterface),
 
 		publishers:       make(map[sfu.StreamId]*janusPublisher),
+		reattaching:      make(map[sfu.StreamId]*janusPublisher),
 		publisherCreated: make(map[sfu.StreamId]*refcountCond),
 		remotePublishers: make(map[sfu.StreamId]*janusRemotePublisher),
 
@@ -480,6 +487,12 @@ func (m *janusSFU) doReconnect(ctx context.Context) {
 
 	m.logger.Println("Reconnection to Janus gateway successful")
 	m.mu.Lock()
+	// Carry ownership through overlapping attempts without exposing stale handles.
+	maps.Copy(m.reattaching, m.publishers)
+	m.reconnectSession = m.session
+	for _, p := range m.reattaching {
+		p.reconnecting.Store(true)
+	}
 	clear(m.publishers)
 	for _, c := range m.publisherCreated {
 		c.cond.Broadcast()
@@ -497,6 +510,9 @@ func (m *janusSFU) notifyClientsReconnected() {
 	defer m.muClients.RUnlock()
 
 	for oldHandle, client := range m.clients {
+		if subscriber, ok := client.(*janusSubscriber); ok {
+			subscriber.reconnecting.Store(true)
+		}
 		go func(oldHandle uint64, client clientInterface) {
 			client.NotifyReconnected()
 			newHandle := client.Handle()
@@ -505,7 +521,14 @@ func (m *janusSFU) notifyClientsReconnected() {
 				m.muClients.Lock()
 				defer m.muClients.Unlock()
 
+				if m.clients[oldHandle] != client || newHandle != client.Handle() {
+					return
+				}
 				delete(m.clients, oldHandle)
+				// Close can finish before the callback updates the client index.
+				if client.JanusHandle() == nil {
+					return
+				}
 				m.clients[newHandle] = client
 			}
 		}(oldHandle, client)
@@ -884,8 +907,9 @@ func (m *janusSFU) NewPublisher(ctx context.Context, listener sfu.Listener, id a
 			streamType: streamType,
 			maxBitrate: maxBitrate,
 
-			closeChan: make(chan struct{}, 1),
-			deferred:  make(chan func(), maxDeferredRequests),
+			handleChanged: make(chan struct{}, 1),
+			closeChan:     make(chan struct{}, 1),
+			deferred:      make(chan func(), maxDeferredRequests),
 		},
 		sdpReady: internal.NewCloser(),
 		id:       id,
@@ -918,6 +942,12 @@ func (m *janusSFU) notifyPublisherCreated(id api.PublicSessionId, streamType sfu
 	m.mu.Lock()
 	defer m.mu.Unlock()
 
+	m.registerPublisherLocked(key, client)
+}
+
+// +checklocks:m.mu
+func (m *janusSFU) registerPublisherLocked(key sfu.StreamId, client *janusPublisher) {
+	delete(m.reattaching, key)
 	m.publishers[key] = client
 	if c, found := m.publisherCreated[key]; found {
 		c.cond.Broadcast()
@@ -1034,8 +1064,9 @@ func (m *janusSFU) NewSubscriber(ctx context.Context, listener sfu.Listener, pub
 			streamType: streamType,
 			maxBitrate: pub.MaxBitrate(),
 
-			closeChan: make(chan struct{}, 1),
-			deferred:  make(chan func(), maxDeferredRequests),
+			handleChanged: make(chan struct{}, 1),
+			closeChan:     make(chan struct{}, 1),
+			deferred:      make(chan func(), maxDeferredRequests),
 		},
 		publisher: publisher,
 

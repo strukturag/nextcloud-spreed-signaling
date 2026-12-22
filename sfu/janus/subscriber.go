@@ -54,10 +54,6 @@ type janusSubscriber struct {
 	holdGeneration     uint64
 }
 
-func (p *janusSubscriber) JanusHandle() *janus.Handle {
-	return p.handle.Load()
-}
-
 func (p *janusSubscriber) Publisher() api.PublicSessionId {
 	return p.publisher
 }
@@ -236,24 +232,44 @@ func (p *janusSubscriber) configureSubstream(substream int) {
 }
 
 func (p *janusSubscriber) NotifyReconnected() {
+	previous, generation := p.reconnectState()
+	if previous == nil {
+		return
+	}
 	ctx, cancel := context.WithTimeout(context.Background(), p.mcu.settings.Timeout())
 	defer cancel()
 	handle, pub, err := p.mcu.getOrCreateSubscriberHandle(ctx, p.publisher, p.streamType)
+	// A lookup may have waited for the publisher across a close or another reconnect.
+	p.mu.Lock()
+	p.mcu.mu.Lock()
+	if p.handle.Load() != previous || generation != p.mcu.reconnectSession {
+		p.mcu.mu.Unlock()
+		p.mu.Unlock()
+		if handle != nil {
+			_, _ = handle.Detach(ctx)
+		}
+		return
+	}
 	if err != nil {
+		p.mcu.mu.Unlock()
+		p.mu.Unlock()
 		// TODO(jojo): Retry?
 		p.logger.Printf("Could not reconnect subscriber for publisher %s: %s", p.publisher, err)
 		p.Close(context.Background())
 		return
 	}
 
-	if prev := p.handle.Swap(handle); prev != nil {
-		if _, err := prev.Detach(context.Background()); err != nil {
-			p.logger.Printf("Error detaching old subscriber handle %d: %s", prev.Id, err)
-		}
-	}
+	p.handle.Store(handle)
 	p.handleId.Store(handle.Id)
 	p.roomId = pub.roomId
 	p.sid = strconv.FormatUint(handle.Id, 10)
+	p.reconnecting.Store(false)
+	p.mcu.mu.Unlock()
+	p.mu.Unlock()
+	p.notifyHandleChanged()
+	if _, err := previous.Detach(ctx); err != nil {
+		p.logger.Printf("Error detaching old subscriber handle %d: %s", previous.Id, err)
+	}
 	p.listener.SubscriberSidUpdated(p)
 	p.logger.Printf("Subscriber %d for publisher %s reconnected on handle %d", p.id, p.publisher, p.handleId.Load())
 }
