@@ -50,10 +50,12 @@ type janusClient struct {
 	// +checklocks:mu
 	bandwidth map[string]*sfu.ClientBandwidthInfo
 
-	handle    atomic.Pointer[janus.Handle]
-	handleId  atomic.Uint64
-	closeChan chan struct{}
-	deferred  chan func()
+	handleChanged chan struct{}
+	reconnecting  atomic.Bool
+	handle        atomic.Pointer[janus.Handle]
+	handleId      atomic.Uint64
+	closeChan     chan struct{}
+	deferred      chan func()
 
 	handleEvent     func(event *janus.EventMsg)
 	handleHangup    func(event *janus.HangupMsg)
@@ -69,6 +71,10 @@ func (c *janusClient) Id() string {
 
 func (c *janusClient) Sid() string {
 	return c.sid
+}
+
+func (c *janusClient) JanusHandle() *janus.Handle {
+	return c.handle.Load()
 }
 
 func (c *janusClient) Handle() uint64 {
@@ -154,7 +160,15 @@ func (c *janusClient) run(handle *janus.Handle, closeChan <-chan struct{}) {
 loop:
 	for {
 		select {
+		case <-c.handleChanged:
+			handle = c.handle.Load()
+			if handle == nil {
+				return
+			}
 		case msg := <-handle.Events:
+			if c.handleChanged != nil && (c.reconnecting.Load() || c.handle.Load() != handle) {
+				continue
+			}
 			switch t := msg.(type) {
 			case *janus.EventMsg:
 				c.handleEvent(t)
@@ -269,4 +283,18 @@ func (c *janusClient) selectStream(ctx context.Context, stream *streamSelection,
 	}
 
 	callback(nil, nil)
+}
+
+func (c *janusClient) reconnectState() (*janus.Handle, *janus.Session) {
+	c.mcu.mu.Lock()
+	defer c.mcu.mu.Unlock()
+	return c.handle.Load(), c.mcu.reconnectSession
+}
+
+// A pending wakeup always causes the loop to reload the latest handle.
+func (c *janusClient) notifyHandleChanged() {
+	select {
+	case c.handleChanged <- struct{}{}:
+	default:
+	}
 }
