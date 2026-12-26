@@ -2076,6 +2076,19 @@ func (r *Room) NotifySessionResumed(session *ClientSession) {
 	session.SendMessage(message)
 }
 
+// notifyNotInCall sends the participants in the call to a session that didn't join it.
+func (r *Room) notifyNotInCall(session *ClientSession) {
+	message := r.getParticipantsUpdateMessage(true)
+	update := message.Event.Update
+	if !hasInCallState(update, session.PublicId()) {
+		update.Users = append(update.Users, api.UserData{
+			"sessionId": string(session.PublicId()),
+			"inCall":    FlagDisconnected,
+		})
+	}
+	session.SendMessage(message)
+}
+
 func (r *Room) NotifySessionChanged(session Session, flags SessionChangeFlag) {
 	if flags&SessionChangeFlags != 0 && session.ClientType() == api.HelloClientTypeVirtual {
 		// Only notify if a virtual session has changed.

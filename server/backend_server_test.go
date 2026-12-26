@@ -108,6 +108,7 @@ func CreateBackendServerForTestFromConfig(t *testing.T, config *goconf.ConfigFil
 	}
 	config.AddOption("sessions", "hashkey", "12345678901234567890123456789012")
 	config.AddOption("sessions", "blockkey", "09876543210987654321098765432109")
+	config.AddOption("sessions", "incallstatetimeout", "0")
 	config.AddOption("clients", "internalsecret", string(testInternalSecret))
 	config.AddOption("geoip", "url", "none")
 	events := eventstest.GetAsyncEventsForTest(t)
@@ -170,6 +171,7 @@ func CreateBackendServerWithClusteringForTestFromConfig(t *testing.T, config1 *g
 	config1.AddOption("backend", "secret", string(testBackendSecret))
 	config1.AddOption("sessions", "hashkey", "12345678901234567890123456789012")
 	config1.AddOption("sessions", "blockkey", "09876543210987654321098765432109")
+	config1.AddOption("sessions", "incallstatetimeout", "0")
 	config1.AddOption("clients", "internalsecret", string(testInternalSecret))
 	config1.AddOption("geoip", "url", "none")
 
@@ -199,6 +201,7 @@ func CreateBackendServerWithClusteringForTestFromConfig(t *testing.T, config1 *g
 	config2.AddOption("backend", "secret", string(testBackendSecret))
 	config2.AddOption("sessions", "hashkey", "12345678901234567890123456789012")
 	config2.AddOption("sessions", "blockkey", "09876543210987654321098765432109")
+	config2.AddOption("sessions", "incallstatetimeout", "0")
 	config2.AddOption("clients", "internalsecret", string(testInternalSecret))
 	config2.AddOption("geoip", "url", "none")
 	events2, err := events.NewAsyncEvents(ctx, nats.ClientURL())

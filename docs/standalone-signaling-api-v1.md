@@ -807,6 +807,11 @@ in the call. In that case the participant information will contain properties
 for both the signaling session id (`sessionId`) and the Nextcloud session id
 (`nextcloudSessionId`).
 
+After joining a room, a client will not receive this event until the server
+knows if the client itself is in the call or the `incallstatetimeout` configured
+in section `sessions` has passed (30 seconds by default). A client that joins the
+call will always be included in the first event it receives.
+
 
 ### All participants "incall" changed events
 

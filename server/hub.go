@@ -111,6 +111,10 @@ var (
 	// Federation requests will be cancelled if they take too long.
 	defaultFederationTimeoutSeconds = 10
 
+	// Sessions that don't join the call are notified about its participants after
+	// this time.
+	defaultInCallStateTimeoutSeconds = 30
+
 	// New connections have to send a "Hello" request after 2 seconds.
 	initialHelloTimeout = 2 * time.Second // +checklocksignore: Global readonly variable.
 
@@ -212,6 +216,10 @@ type Hub struct {
 	expiredSessions map[Session]time.Time
 	// +checklocks:mu
 	anonymousSessions map[*ClientSession]time.Time
+	// Sessions that joined a room and are waiting for their in-call state.
+	// +checklocks:mu
+	inCallStateSessions map[*ClientSession]time.Time
+	inCallStateTimeout  atomic.Int64
 	// +checklocks:mu
 	expectHelloClients map[ClientWithSession]time.Time
 	// +checklocks:mu
@@ -295,6 +303,18 @@ func (h *Hub) loadTimeouts(cfg *goconf.ConfigFile) {
 	storeRequestTimeout(h.logger, cfg, "backend", defaultBackendTimeoutSeconds, "backend requests", &h.backendTimeout)
 	storeRequestTimeout(h.logger, cfg, "mcu", defaultMcuTimeoutSeconds, "MCU requests", &h.mcuTimeout)
 	storeRequestTimeout(h.logger, cfg, "federation", defaultFederationTimeoutSeconds, "federation requests", &h.federationTimeout)
+	h.loadInCallStateTimeout(cfg)
+}
+
+func (h *Hub) loadInCallStateTimeout(cfg *goconf.ConfigFile) {
+	seconds, err := cfg.GetInt("sessions", "incallstatetimeout")
+	if err != nil || seconds < 0 {
+		seconds = defaultInCallStateTimeoutSeconds
+	}
+	timeout := time.Duration(seconds) * time.Second
+	if prev := time.Duration(h.inCallStateTimeout.Swap(int64(timeout))); prev != timeout {
+		h.logger.Printf("Using a timeout of %s for the in-call state of sessions", timeout)
+	}
 }
 
 func (h *Hub) getBackendTimeout() time.Duration {
@@ -451,13 +471,14 @@ func NewHub(ctx context.Context, cfg *goconf.ConfigFile, events events.AsyncEven
 
 		allowSubscribeAnyStream: allowSubscribeAnyStream,
 
-		expiredSessions:    make(map[Session]time.Time),
-		anonymousSessions:  make(map[*ClientSession]time.Time),
-		expectHelloClients: make(map[ClientWithSession]time.Time),
-		dialoutSessions:    make(map[*ClientSession]bool),
-		remoteSessions:     make(map[*RemoteSession]bool),
-		federatedSessions:  make(map[*ClientSession]bool),
-		federationClients:  make(map[*FederationClient]bool),
+		expiredSessions:     make(map[Session]time.Time),
+		anonymousSessions:   make(map[*ClientSession]time.Time),
+		inCallStateSessions: make(map[*ClientSession]time.Time),
+		expectHelloClients:  make(map[ClientWithSession]time.Time),
+		dialoutSessions:     make(map[*ClientSession]bool),
+		remoteSessions:      make(map[*RemoteSession]bool),
+		federatedSessions:   make(map[*ClientSession]bool),
+		federationClients:   make(map[*FederationClient]bool),
 
 		backend: backend,
 
@@ -1036,6 +1057,16 @@ func (h *Hub) checkAnonymousSessions(now time.Time) {
 }
 
 // +checklocks:h.mu
+func (h *Hub) checkInCallStateSessions(now time.Time) {
+	for session, timeout := range h.inCallStateSessions {
+		if now.After(timeout) {
+			delete(h.inCallStateSessions, session)
+			session.onInCallStateTimeout()
+		}
+	}
+}
+
+// +checklocks:h.mu
 func (h *Hub) checkInitialHello(now time.Time) {
 	for client, timeout := range h.expectHelloClients {
 		if now.After(timeout) {
@@ -1058,6 +1089,7 @@ func (h *Hub) performHousekeeping(now time.Time) {
 
 	h.checkExpiredSessions(now)
 	h.checkAnonymousSessions(now)
+	h.checkInCallStateSessions(now)
 	h.checkInitialHello(now)
 }
 
@@ -1079,6 +1111,7 @@ func (h *Hub) removeSession(session Session) (removed bool) {
 	if session, ok := session.(*ClientSession); ok {
 		delete(h.federatedSessions, session)
 		delete(h.anonymousSessions, session)
+		delete(h.inCallStateSessions, session)
 		delete(h.dialoutSessions, session)
 	}
 	if h.IsShutdownScheduled() && !h.hasSessionsLocked(false) {
@@ -2618,6 +2651,20 @@ func (h *Hub) createRoomLocked(id string, properties json.RawMessage, backend *t
 	return room, nil
 }
 
+// waitForInCallState must be called before the session joins a room.
+func (h *Hub) waitForInCallState(session *ClientSession) {
+	timeout := time.Duration(h.inCallStateTimeout.Load())
+	if timeout == 0 || session.ClientType() == api.HelloClientTypeInternal {
+		// Internal clients are not in the call but need to know all participants.
+		return
+	}
+
+	session.startWaitForInCallState()
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	h.inCallStateSessions[session] = time.Now().Add(timeout)
+}
+
 func (h *Hub) processJoinRoom(session *ClientSession, message *api.ClientMessage, room *talk.BackendClientResponse, joinTime time.Time) {
 	if room.Type == "error" {
 		session.SendMessage(message.NewErrorServerMessage(room.Error))
@@ -2631,6 +2678,7 @@ func (h *Hub) processJoinRoom(session *ClientSession, message *api.ClientMessage
 	h.mu.Lock()
 	delete(h.federatedSessions, session)
 	h.mu.Unlock()
+	h.waitForInCallState(session)
 
 	// Messages to the session are held back until the response was sent, so
 	// the client knows that the events of the room belong to the joined room.

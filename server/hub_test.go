@@ -133,6 +133,8 @@ func getTestConfig(server *httptest.Server) (*goconf.ConfigFile, error) {
 	config.AddOption("backend", "secret", string(testBackendSecret))
 	config.AddOption("sessions", "hashkey", "12345678901234567890123456789012")
 	config.AddOption("sessions", "blockkey", "09876543210987654321098765432109")
+	// Most tests expect that sessions are notified about calls they are not in.
+	config.AddOption("sessions", "incallstatetimeout", "0")
 	config.AddOption("clients", "internalsecret", string(testInternalSecret))
 	config.AddOption("geoip", "url", "none")
 	return config, nil
