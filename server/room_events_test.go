@@ -1785,7 +1785,8 @@ func TestRoom_LeftSessionsRemovedOnAllServers(t *testing.T) {
 			assertRoomUsers(t, roomId, []*Hub{hub1, hub2}, sid1)
 
 			// A new session with the same room session id replaces the first one,
-			// Talk is not notified and doesn't send an in-call change.
+			// Talk is not notified and doesn't send an in-call change. The other
+			// sessions must be notified that the first one is no longer in the call.
 			beforeLeave := time.Now().UnixNano()
 			client3, hello3 := NewTestClientWithHello(ctx, t, server2, hub2, testDefaultUserId+"3")
 			defer client3.CloseWithBye()
@@ -1797,19 +1798,26 @@ func TestRoom_LeftSessionsRemovedOnAllServers(t *testing.T) {
 			}
 			client1.RunUntilClosed(ctx)
 			if _, ignored, ok := client2.RunUntilJoinedAndReturn(ctx, hello3.Hello); ok {
-				if len(ignored) == 0 {
-					client2.RunUntilLeft(ctx, hello1.Hello)
-				} else if assert.Len(ignored, 1) {
-					client2.checkMessageRoomLeave(ignored[0], hello1.Hello)
-				}
+				client2.RunUntilLeftWhileInCall(ctx, sid1, ignored...)
 			}
-			client3.RunUntilJoined(ctx, hello2.Hello, hello3.Hello)
-
 			// The session is removed from the users on all servers.
 			assert.Eventually(func() bool {
 				_, found := room2.getUsers().Map()[sid1]
 				return !found
 			}, time.Second, 10*time.Millisecond)
+			require.NoError(room2.waitForPendingEvents(ctx))
+
+			// The new session might have joined before the first one was removed.
+			if _, ignored, ok := client3.RunUntilJoinedAndReturn(ctx, hello2.Hello, hello3.Hello); ok {
+				if len(ignored) == 0 {
+					ctx2, cancel2 := context.WithTimeout(ctx, 100*time.Millisecond)
+					ignored, _ = client3.GetPendingMessages(ctx2)
+					cancel2()
+				}
+				for _, msg := range ignored {
+					client3.checkMessageLeftCall(msg, sid1)
+				}
+			}
 
 			// In-call changes that were received before the session left are
 			// ignored.

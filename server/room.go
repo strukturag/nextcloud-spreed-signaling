@@ -681,7 +681,9 @@ func (r *Room) processBackendRoomRequestAsyncRoom(message *events.AsyncRoomMessa
 		delete(r.leftSessions, message.SessionId)
 		r.notifySessionJoined(message.SessionId)
 	case "sessionleft":
-		r.removeLeftUser(message.SessionId, message.LeftTime)
+		if r.removeLeftUser(message) {
+			r.publishLeftCall(message.SessionId)
+		}
 	default:
 		r.logger.Printf("Unsupported async room request with type %s in %s: %+v", message.Type, r.Id(), message)
 	}
@@ -1016,6 +1018,18 @@ func (r *Room) removeSessionFromCallLocked(session Session) bool {
 	return true
 }
 
+// isInCallLocked checks if other sessions know that the session is in the call.
+// +checklocksread:r.mu
+func (r *Room) isInCallLocked(session Session) bool {
+	if r.inCallSessions[session] || isUserInCall(r.users[session.PublicId()]) {
+		return true
+	}
+
+	// No in-call change is necessary for internal and virtual sessions.
+	s, ok := session.(SessionWithInCall)
+	return ok && s.GetInCall()&FlagInCall != 0
+}
+
 // Returns "true" if there are still clients in the room.
 func (r *Room) RemoveSession(session Session) bool {
 	r.membershipMu.Lock()
@@ -1029,6 +1043,7 @@ func (r *Room) RemoveSession(session Session) bool {
 	sid := session.PublicId()
 	r.statsRoomSessionsCurrent.With(prometheus.Labels{"clienttype": string(session.ClientType())}).Dec()
 	delete(r.sessions, sid)
+	inCall := r.isInCallLocked(session)
 	r.removeUserLocked(sid)
 	if virtualSession, ok := session.(*VirtualSession); ok {
 		delete(r.virtualSessions, virtualSession)
@@ -1074,6 +1089,7 @@ func (r *Room) RemoveSession(session Session) bool {
 			SessionId:  sid,
 			ClientType: session.ClientType(),
 			LeftTime:   time.Now().UnixNano(),
+			InCall:     inCall,
 		},
 	}); err != nil {
 		r.logger.Printf("Error publishing left event for session %s: %s", sid, err)
@@ -1084,12 +1100,16 @@ func (r *Room) RemoveSession(session Session) bool {
 // removeLeftUser removes the stored user data of a session that left the room
 // on any server. In-call changes of the session that were received by the
 // backend server before the session left are ignored afterwards.
-func (r *Room) removeLeftUser(sessionId api.PublicSessionId, left int64) {
+//
+// Returns "true" if the other sessions must be notified that the session is no
+// longer in the call.
+func (r *Room) removeLeftUser(message *events.AsyncRoomMessage) bool {
+	sessionId, left := message.SessionId, message.LeftTime
 	if left != 0 {
 		if r.lastInCallReceived[sessionId] > left {
 			// The session joined the room again and changed its in-call state
 			// after it left.
-			return
+			return false
 		}
 
 		r.lastInCallReceived[sessionId] = left
@@ -1099,15 +1119,49 @@ func (r *Room) removeLeftUser(sessionId api.PublicSessionId, left int64) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 
+	inCall := isUserInCall(r.users[sessionId])
 	if _, found := r.sessions[sessionId]; found {
 		// The session joined the room again in the meantime.
-		return
+		return message.InCall && !inCall
 	}
 
 	if left != 0 {
 		r.leftSessions[sessionId] = true
 	}
 	r.removeUserLocked(sessionId)
+	return message.InCall || inCall
+}
+
+// publishLeftCall notifies the local sessions that a session is no longer in the
+// call because it left the room, e.g. if it expired or was replaced by a new
+// session. Talk doesn't send an in-call change in this case, or the change can no
+// longer be assigned to the session.
+//
+// Clients may assume that participants not contained in an update didn't change,
+// so it is not sufficient to remove the session from the list of users.
+func (r *Room) publishLeftCall(sessionId api.PublicSessionId) {
+	sessions := slices.DeleteFunc(r.getPublishSessions(), func(session Session) bool {
+		// The session might have joined the room again and is about to join the call.
+		return session.PublicId() == sessionId
+	})
+	if len(sessions) == 0 {
+		return
+	}
+
+	message := r.getParticipantsUpdateMessage(true)
+	message.Event.Update.Changed = api.UserDataList{newDisconnectedUser(sessionId)}
+	for _, session := range sessions {
+		session.QueueMessage(message)
+	}
+}
+
+// newDisconnectedUser returns the data of a session that is not in the call.
+func newDisconnectedUser(sessionId api.PublicSessionId) api.UserData {
+	return api.UserData{
+		"sessionId": sessionId,
+		"inCall":    FlagDisconnected,
+		"lastPing":  time.Now().Unix(),
+	}
 }
 
 func (r *Room) publish(message *api.ServerMessage) error {
@@ -2081,10 +2135,7 @@ func (r *Room) notifyNotInCall(session *ClientSession) {
 	message := r.getParticipantsUpdateMessage(true)
 	update := message.Event.Update
 	if !hasInCallState(update, session.PublicId()) {
-		update.Users = append(update.Users, api.UserData{
-			"sessionId": string(session.PublicId()),
-			"inCall":    FlagDisconnected,
-		})
+		update.Users = append(update.Users, newDisconnectedUser(session.PublicId()))
 	}
 	session.SendMessage(message)
 }

@@ -22,6 +22,8 @@ package server
 import (
 	"context"
 	"encoding/json"
+	"maps"
+	"slices"
 	"strconv"
 	"testing"
 	"time"
@@ -31,6 +33,7 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/strukturag/nextcloud-spreed-signaling/v2/api"
+	"github.com/strukturag/nextcloud-spreed-signaling/v2/async/events"
 	"github.com/strukturag/nextcloud-spreed-signaling/v2/talk"
 )
 
@@ -46,6 +49,8 @@ type inCallStateTest struct {
 	hubs    []*Hub
 	clients []*TestClient
 	ids     []api.PublicSessionId
+	// Sessions each client assumes to be in the call.
+	visible []map[api.PublicSessionId]bool
 }
 
 // newInCallStateTest creates two clients (on different hubs if clustered) that joined a
@@ -75,6 +80,7 @@ func newInCallStateTest(ctx context.Context, t *testing.T) *inCallStateTest {
 		hubs:    []*Hub{hub1, hub2},
 		clients: []*TestClient{client1, client2},
 		ids:     []api.PublicSessionId{hello1.Hello.SessionId, hello2.Hello.SessionId},
+		visible: []map[api.PublicSessionId]bool{{}, {}},
 	}
 }
 
@@ -141,6 +147,59 @@ func (i *inCallStateTest) expectInCall(idx int, expected map[api.PublicSessionId
 			}
 		}
 		assert.Equal(i.t, expected, received, "wrong participants for client %d", idx+1)
+	}
+}
+
+// runUntilVisible receives messages until a client assumes that exactly the given sessions
+// are in the call. A participant that is not contained in an update didn't change.
+func (i *inCallStateTest) runUntilVisible(idx int, expected ...api.PublicSessionId) {
+	i.t.Helper()
+	expected = slices.Sorted(slices.Values(expected))
+	for {
+		visible := slices.Sorted(maps.Keys(i.visible[idx]))
+		if slices.Equal(expected, visible) {
+			return
+		}
+
+		msg, ok := i.clients[idx].RunUntilMessage(i.ctx)
+		if !ok {
+			assert.Fail(i.t, "wrong participants", "expected %v in the call for client %d, got %v", expected, idx+1, visible)
+			return
+		} else if msg.Type != "event" || msg.Event.Target != "participants" || msg.Event.Type != "update" {
+			continue
+		}
+
+		for _, user := range msg.Event.Update.Users {
+			if id, found := user.SessionId(); assert.True(i.t, found, "no session id in %+v", user) {
+				if isUserInCall(user) {
+					i.visible[idx][id] = true
+				} else {
+					delete(i.visible[idx], id)
+				}
+			}
+		}
+	}
+}
+
+// joinCall lets both clients join the call.
+func (i *inCallStateTest) joinCall() {
+	i.t.Helper()
+	i.changeInCall(0, FlagInCall)
+	i.changeInCall(1, FlagInCall)
+	i.runUntilVisible(0, i.ids...)
+	i.runUntilVisible(1, i.ids...)
+}
+
+// waitSynced waits until the room of a session received the participants from other
+// servers. It was created again if the session was the only one on its server.
+func (i *inCallStateTest) waitSynced(idx int) {
+	i.t.Helper()
+	room := i.session(idx).GetRoom()
+	require.NotNil(i.t, room)
+	select {
+	case <-room.synced:
+	case <-i.ctx.Done():
+		require.NoError(i.t, i.ctx.Err())
 	}
 }
 
@@ -292,6 +351,7 @@ func TestInCallState_LeaveRoom(t *testing.T) {
 	runInCallStateTest(t, func(i *inCallStateTest) {
 		i.changeInCall(0, FlagInCall)
 		i.expectInCall(0, map[api.PublicSessionId]int{i.ids[0]: FlagInCall})
+		i.expectNoMessage(1)
 
 		MustSucceed2(i.t, i.clients[1].JoinRoom, i.ctx, "")
 		// Updates from federated rooms are not skipped.
@@ -336,4 +396,143 @@ func TestInCallState_Timeout(t *testing.T) {
 		hub.loadInCallStateTimeout(config)
 		assert.Equal(t, expected, time.Duration(hub.inCallStateTimeout.Load()), "for \"%s\"", value)
 	}
+}
+
+// Participants that left the call must be reported to all sessions, even if the session
+// that left didn't leave the call before.
+func TestInCallState_SessionClosed(t *testing.T) {
+	t.Parallel()
+	runInCallStateTest(t, func(i *inCallStateTest) {
+		i.joinCall()
+		i.clients[1].CloseWithBye()
+		i.runUntilVisible(0, i.ids[0])
+	})
+}
+
+func TestInCallState_SessionExpired(t *testing.T) {
+	t.Parallel()
+	runInCallStateTest(t, func(i *inCallStateTest) {
+		i.joinCall()
+		i.clients[1].Close()
+		require.NoError(i.t, i.clients[1].WaitForClientRemoved(i.ctx))
+		i.expectNoMessage(0)
+
+		i.hubs[1].performHousekeeping(time.Now().Add(sessionExpireDuration + time.Second))
+		i.runUntilVisible(0, i.ids[0])
+	})
+}
+
+// A client that lost its connection creates a new session with the same room session. The
+// participant must not be shown twice.
+func TestInCallState_SessionReplaced(t *testing.T) {
+	t.Parallel()
+	runInCallStateTest(t, func(i *inCallStateTest) {
+		i.joinCall()
+		i.clients[1].Close()
+		require.NoError(i.t, i.clients[1].WaitForClientRemoved(i.ctx))
+
+		roomSessionId := api.RoomSessionId(i.roomId + "-" + string(i.ids[1]))
+		client, hello := NewTestClientWithHello(i.ctx, i.t, i.clients[0].server, i.hubs[0], testDefaultUserId+"2")
+		i.t.Cleanup(client.CloseWithBye)
+		MustSucceed3(i.t, client.JoinRoomWithRoomSession, i.ctx, i.roomId, roomSessionId)
+		i.runUntilVisible(0, i.ids[0])
+
+		i.hubs[1] = i.hubs[0]
+		i.clients[1] = client
+		i.ids[1] = hello.Hello.SessionId
+		clear(i.visible[1])
+
+		i.changeInCall(1, FlagInCall)
+		i.runUntilVisible(0, i.ids...)
+		i.runUntilVisible(1, i.ids...)
+	})
+}
+
+// No additional update is sent if the session left the call before it left the room.
+func TestInCallState_LeaveCallAndRoom(t *testing.T) {
+	t.Parallel()
+	runInCallStateTest(t, func(i *inCallStateTest) {
+		i.joinCall()
+		i.changeInCall(1, FlagDisconnected)
+		i.runUntilVisible(0, i.ids[0])
+		i.runUntilVisible(1, i.ids[0])
+
+		i.clients[1].CloseWithBye()
+		if msg, ok := i.clients[0].RunUntilMessage(i.ctx); ok && assert.NotNil(i.t, msg.Event) {
+			assert.Equal(i.t, "leave", msg.Event.Type)
+		}
+		i.expectNoMessage(0)
+	})
+}
+
+// A session that joined the room again must not be notified that it left the call.
+func TestInCallState_RejoinRoom(t *testing.T) {
+	t.Parallel()
+	runInCallStateTest(t, func(i *inCallStateTest) {
+		i.joinCall()
+		left := time.Now()
+		MustSucceed2(i.t, i.clients[1].JoinRoom, i.ctx, "")
+		i.runUntilVisible(0, i.ids[0])
+
+		MustSucceed2(i.t, i.clients[1].JoinRoom, i.ctx, i.roomId)
+		i.waitSynced(1)
+		// The event was delayed and is received after the session joined again.
+		require.NoError(i.t, i.hubs[0].events.PublishBackendRoomMessage(i.roomId, i.session(0).Backend(), &events.AsyncMessage{
+			Type: "asyncroom",
+			AsyncRoom: &events.AsyncRoomMessage{
+				Type:       "sessionleft",
+				SessionId:  i.ids[1],
+				ClientType: api.HelloClientTypeClient,
+				LeftTime:   left.UnixNano(),
+				InCall:     true,
+			},
+		}))
+		i.changeInCall(1, FlagInCall)
+		i.runUntilVisible(0, i.ids...)
+		for {
+			msg, ok := i.clients[1].RunUntilMessage(i.ctx)
+			if !ok {
+				return
+			} else if msg.Type != "event" || msg.Event.Target != "participants" {
+				continue
+			}
+
+			if update, ok := checkMessageParticipantsInCall(i.t, msg); ok {
+				users := api.UserDataList(update.Users).Map()
+				assert.True(i.t, isUserInCall(users[i.ids[0]]), "wrong participants %+v", update.Users)
+				assert.True(i.t, isUserInCall(users[i.ids[1]]), "wrong participants %+v", update.Users)
+			}
+			return
+		}
+	})
+}
+
+// Participants that left the call while updates were held back are part of the next one.
+func TestInCallState_LeftWhileWaiting(t *testing.T) {
+	t.Parallel()
+	runInCallStateTest(t, func(i *inCallStateTest) {
+		i.changeInCall(0, FlagInCall)
+		i.expectInCall(0, map[api.PublicSessionId]int{i.ids[0]: FlagInCall})
+		i.changeInCall(0, FlagDisconnected)
+		i.expectInCall(0, map[api.PublicSessionId]int{i.ids[0]: FlagDisconnected})
+		i.expectNoMessage(1)
+
+		i.changeInCall(1, FlagInCall)
+		i.expectInCall(1, map[api.PublicSessionId]int{i.ids[0]: FlagDisconnected, i.ids[1]: FlagInCall})
+		i.changeInCall(1, FlagInCall|FlagWithAudio)
+		i.expectInCall(1, map[api.PublicSessionId]int{i.ids[1]: FlagInCall | FlagWithAudio})
+	})
+}
+
+func TestInCallState_JoinAgainWhileWaiting(t *testing.T) {
+	t.Parallel()
+	runInCallStateTest(t, func(i *inCallStateTest) {
+		for _, inCall := range []int{FlagInCall, FlagDisconnected, FlagInCall} {
+			i.changeInCall(0, inCall)
+			i.expectInCall(0, map[api.PublicSessionId]int{i.ids[0]: inCall})
+		}
+
+		i.changeInCall(1, FlagInCall)
+		i.expectInCall(1, map[api.PublicSessionId]int{i.ids[0]: FlagInCall, i.ids[1]: FlagInCall})
+	})
 }

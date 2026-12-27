@@ -6544,13 +6544,8 @@ func TestVirtualClientSessions(t *testing.T) {
 				require.NoError(err)
 			}
 
-			if msg, ok := client1.RunUntilMessage(ctx); ok {
-				client1.checkMessageRoomLeaveSession(msg, virtualSession.PublicId())
-			}
-
-			if msg, ok := client2.RunUntilMessage(ctx); ok {
-				client1.checkMessageRoomLeaveSession(msg, virtualSession.PublicId())
-			}
+			client1.RunUntilLeftWhileInCall(ctx, virtualSession.PublicId())
+			client2.RunUntilLeftWhileInCall(ctx, virtualSession.PublicId())
 		})
 	}
 }

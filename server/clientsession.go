@@ -216,6 +216,9 @@ type ClientSession struct {
 	// Set if an update of the participants was skipped while waiting.
 	// +checklocks:filterDuplicateLock
 	skippedParticipantsUpdate bool
+	// Participants that left the call according to the skipped updates.
+	// +checklocks:filterDuplicateLock
+	skippedLeftParticipants api.UserDataMap
 
 	responseHandlersLock sync.Mutex
 	// +checklocks:responseHandlersLock
@@ -458,6 +461,7 @@ func (s *ClientSession) onRoomSet(hasRoom bool, joinTime time.Time) {
 	if !hasRoom {
 		// Updates of federated rooms are held back by the remote server.
 		s.waitingForInCallState = false
+		s.skippedLeftParticipants = nil
 	}
 }
 
@@ -1990,10 +1994,12 @@ func (s *ClientSession) startWaitForInCallState() {
 
 	s.waitingForInCallState = true
 	s.skippedParticipantsUpdate = false
+	s.skippedLeftParticipants = nil
 }
 
 // skipParticipantsUpdate returns true if the update must not be sent to the session yet.
-// No participants get lost, updates always contain everybody that is in the call.
+// Nothing gets lost, updates always contain everybody that is in the call and participants
+// that left the call are added to the next update.
 func (s *ClientSession) skipParticipantsUpdate(update *api.RoomEventServerMessage) bool {
 	s.filterDuplicateLock.Lock()
 	defer s.filterDuplicateLock.Unlock()
@@ -2002,11 +2008,46 @@ func (s *ClientSession) skipParticipantsUpdate(update *api.RoomEventServerMessag
 		return false
 	} else if !hasInCallState(update, s.PublicId()) {
 		s.skippedParticipantsUpdate = true
+		for _, user := range update.Changed {
+			sessionId, found := user.SessionId()
+			if _, changed := user["inCall"]; !found || !changed {
+				continue
+			}
+
+			if isUserInCall(user) {
+				delete(s.skippedLeftParticipants, sessionId)
+			} else {
+				if s.skippedLeftParticipants == nil {
+					s.skippedLeftParticipants = make(api.UserDataMap)
+				}
+				s.skippedLeftParticipants[sessionId] = user
+			}
+		}
 		return true
 	}
 
 	s.waitingForInCallState = false
 	return false
+}
+
+// getChangedParticipants returns the changed participants of an update that will be sent to
+// the session, including the ones that left the call while updates were skipped.
+func (s *ClientSession) getChangedParticipants(update *api.RoomEventServerMessage) api.UserDataList {
+	s.filterDuplicateLock.Lock()
+	defer s.filterDuplicateLock.Unlock()
+
+	left := s.skippedLeftParticipants
+	s.skippedLeftParticipants = nil
+	if len(left) == 0 || update.All {
+		return update.Changed
+	}
+
+	for _, user := range update.Changed {
+		if sessionId, found := user.SessionId(); found {
+			delete(left, sessionId)
+		}
+	}
+	return slices.Concat(update.Changed, left.Users())
 }
 
 // hasInCallState checks if the update tells whether the given session is in the call.
@@ -2067,7 +2108,8 @@ func (s *ClientSession) filterMessage(message *api.ServerMessage, sendTime time.
 					return nil, nil
 				}
 
-				if len(m.Changed) == 0 {
+				changed := s.getChangedParticipants(m)
+				if len(changed) == 0 {
 					break
 				}
 
@@ -2081,7 +2123,7 @@ func (s *ClientSession) filterMessage(message *api.ServerMessage, sendTime time.
 				// The same message might be sent to multiple sessions concurrently,
 				// so create unique copy of message for only this client.
 				merged := slices.Clone(m.Users)
-				for _, entry := range m.Changed {
+				for _, entry := range changed {
 					if sid, found := entry.SessionId(); found && users[sid] {
 						continue
 					}
