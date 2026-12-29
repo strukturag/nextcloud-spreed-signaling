@@ -35,6 +35,7 @@ import (
 	"github.com/stretchr/testify/require"
 	"github.com/strukturag/nextcloud-spreed-signaling/v2/dns/internal"
 	logtest "github.com/strukturag/nextcloud-spreed-signaling/v2/log/test"
+	signalingtest "github.com/strukturag/nextcloud-spreed-signaling/v2/test"
 )
 
 func NewMonitorForTest(t *testing.T, interval time.Duration, lookup *internal.MockLookup) *Monitor {
@@ -376,4 +377,25 @@ func TestMonitorDeadlock(t *testing.T) {
 	monitor.mu.Lock()
 	defer monitor.mu.Unlock()
 	assert.Empty(t, monitor.hostnames)
+}
+
+func TestMonitorStopWhileCheckingEntries(t *testing.T) {
+	t.Parallel()
+
+	monitor, err := NewMonitor(logtest.NewLoggerForTest(t), time.Hour, nil)
+	require.NoError(t, err)
+
+	// Stop the monitor after it has checked that it is still running but before
+	// it waits for entries.
+	signalingtest.AssertCancelledWait(t, func(ctx context.Context) {
+		monitor.stopCtx = ctx
+		stopped := make(chan struct{})
+		context.AfterFunc(ctx, func() {
+			defer close(stopped)
+			monitor.Stop()
+		})
+
+		monitor.run()
+		<-stopped
+	})
 }

@@ -28,6 +28,7 @@ import (
 	"strconv"
 	"strings"
 	"sync/atomic"
+	"time"
 
 	"github.com/pion/sdp/v3"
 
@@ -42,6 +43,12 @@ import (
 const (
 	ExtensionUrlPlayoutDelay     = "http://www.webrtc.org/experiments/rtp-hdrext/playout-delay"
 	ExtensionUrlVideoOrientation = "urn:3gpp:video-orientation"
+)
+
+const (
+	// Intervals between attempts to attach a publisher again after a reconnect.
+	initialReattachInterval = 100 * time.Millisecond
+	maxReattachInterval     = time.Second
 )
 
 const (
@@ -134,11 +141,29 @@ func (p *janusPublisher) NotifyReconnected() {
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), m.settings.Timeout())
 	defer cancel()
-	handle, session, roomId, _, err := p.mcu.getOrCreatePublisherHandle(ctx, p.id, p.streamType, p.settings)
+	backoff, err := async.NewExponentialBackoff(initialReattachInterval, maxReattachInterval)
 	if err != nil {
-		p.logger.Printf("Could not reconnect publisher %s: %s", p.id, err)
-		// TODO(jojo): Retry
+		p.logger.Printf("Could not create exponential backoff: %s", err)
 		return
+	}
+
+	handle, session, roomId, _, err := m.getOrCreatePublisherHandle(ctx, p.id, p.streamType, p.settings)
+	for err != nil {
+		p.logger.Printf("Could not reconnect publisher %s: %s", p.id, err)
+		backoff.Wait(ctx)
+		if current, currentGeneration := p.reconnectState(); current != previous || currentGeneration != generation {
+			// Closed in the meantime or processed by another reconnect.
+			return
+		}
+		if ctx.Err() != nil {
+			// Close so the session no longer uses the publisher with the old handle
+			// and a new one can be created.
+			p.logger.Printf("Publisher %s could not be reconnected, closing", p.id)
+			p.Close(context.Background())
+			return
+		}
+
+		handle, session, roomId, _, err = m.getOrCreatePublisherHandle(ctx, p.id, p.streamType, p.settings)
 	}
 
 	// Do not publish a handle from an obsolete session or revive a closed client.

@@ -42,6 +42,7 @@ import (
 	"github.com/strukturag/nextcloud-spreed-signaling/v2/sfu"
 	"github.com/strukturag/nextcloud-spreed-signaling/v2/sfu/test"
 	"github.com/strukturag/nextcloud-spreed-signaling/v2/talk"
+	signalingtest "github.com/strukturag/nextcloud-spreed-signaling/v2/test"
 )
 
 func TestBandwidth_Client(t *testing.T) {
@@ -1523,4 +1524,36 @@ func TestClientSession_MaxQueuedMessages(t *testing.T) {
 	// message that exceeded the limit was dropped.
 	assert.LessOrEqual(received, queued)
 	waitForSessionRemoved(ctx, t, hub, hello.Hello.SessionId)
+}
+
+func TestClientSessionWaitForPublisherCancelled(t *testing.T) {
+	t.Parallel()
+
+	session := &ClientSession{}
+	session.mu.Lock()
+	session.publishersCond.L = &session.mu
+	session.mu.Unlock()
+	signalingtest.AssertCancelledWait(t, func(ctx context.Context) {
+		assert.Nil(t, session.GetOrWaitForPublisher(ctx, sfu.StreamTypeVideo))
+	})
+}
+
+func TestClientSessionWaitForCreatingPublisherCancelled(t *testing.T) {
+	t.Parallel()
+
+	session := &ClientSession{
+		creatingPublishers: map[sfu.StreamType]bool{
+			sfu.StreamTypeVideo: true,
+		},
+	}
+	session.mu.Lock()
+	session.publishersCond.L = &session.mu
+	session.mu.Unlock()
+	signalingtest.AssertCancelledWait(t, func(ctx context.Context) {
+		session.mu.Lock()
+		defer session.mu.Unlock()
+
+		_, found := session.waitForCreatingPublisherLocked(ctx, sfu.StreamTypeVideo)
+		assert.False(t, found)
+	})
 }

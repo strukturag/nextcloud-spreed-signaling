@@ -85,6 +85,8 @@ type JanusGateway struct {
 	// +checklocks:mu
 	attachCount int
 	// +checklocks:mu
+	attachErrors int
+	// +checklocks:mu
 	joinCount int
 
 	// +checklocks:mu
@@ -122,6 +124,21 @@ func (g *JanusGateway) RegisterHandlers(handlers map[string]JanusHandler) {
 	g.mu.Lock()
 	defer g.mu.Unlock()
 	maps.Copy(g.handlers, handlers)
+}
+
+// SetAttachErrors lets the given number of following "attach" requests fail.
+func (g *JanusGateway) SetAttachErrors(count int) {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	g.attachErrors = count
+}
+
+// JoinCount returns the number of "join" requests of subscribers. They are only
+// counted for tests that simulate errors while joining.
+func (g *JanusGateway) JoinCount() int {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	return g.joinCount
 }
 
 func (g *JanusGateway) Info(ctx context.Context) (*janus.InfoMsg, error) {
@@ -466,6 +483,16 @@ func (g *JanusGateway) processRequest(msg api.StringMap) any {
 
 	switch method {
 	case "attach":
+		if g.attachErrors > 0 {
+			g.attachErrors--
+			return &janus.ErrorMsg{
+				Err: janus.ErrorData{
+					Code:   janus.JANUS_ERROR_UNKNOWN,
+					Reason: "Fail for test",
+				},
+			}
+		}
+
 		if strings.Contains(g.t.Name(), "AlreadyJoinedAttachError") {
 			g.attachCount++
 			if g.attachCount == 4 {

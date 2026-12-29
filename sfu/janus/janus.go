@@ -508,8 +508,8 @@ func (m *janusSFU) notifyClientsReconnected() {
 	defer m.muClients.RUnlock()
 
 	for oldHandle, client := range m.clients {
-		if subscriber, ok := client.(*janusSubscriber); ok {
-			subscriber.reconnecting.Store(true)
+		if subscriber, ok := client.(interface{ markReconnecting() }); ok {
+			subscriber.markReconnecting()
 		}
 		go func(oldHandle uint64, client clientInterface) {
 			client.NotifyReconnected()
@@ -1285,8 +1285,9 @@ func (m *janusSFU) NewRemoteSubscriber(ctx context.Context, listener sfu.Listene
 				streamType: publisher.StreamType(),
 				maxBitrate: pub.MaxBitrate(),
 
-				closeChan: make(chan struct{}, 1),
-				deferred:  make(chan func(), maxDeferredRequests),
+				handleChanged: make(chan struct{}, 1),
+				closeChan:     make(chan struct{}, 1),
+				deferred:      make(chan func(), maxDeferredRequests),
 			},
 			publisher: pub.id,
 
@@ -1305,6 +1306,8 @@ func (m *janusSFU) NewRemoteSubscriber(ctx context.Context, listener sfu.Listene
 	client.janusClient.handleSlowLink = client.handleSlowLink
 	client.janusClient.handleMedia = client.handleMedia
 	client.attachHandle = client.attachRemoteHandle
+	client.self = client
+	client.releaseRemote = client.releaseRemotePublisher
 	m.registerClient(client)
 	go client.run(handle, client.closeChan)
 	m.stats.IncSubscriber(publisher.StreamType())

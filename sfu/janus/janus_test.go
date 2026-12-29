@@ -139,7 +139,7 @@ func (t *TestMcuListener) SubscriberSidUpdated(subscriber sfu.Subscriber) {
 }
 
 func (t *TestMcuListener) PublisherClosed(publisher sfu.Publisher) {
-
+	t.closed.Store(true)
 }
 
 func (t *TestMcuListener) SubscriberClosed(subscriber sfu.Subscriber) {
@@ -2738,4 +2738,105 @@ func Test_JanusRemoteSubscriberReconnect(t *testing.T) {
 
 	assert.NotEqual(oldHandle, subscriber.Handle())
 	assert.False(listener2.closed.Load())
+}
+
+type subscriberClosedListener struct {
+	*TestMcuListener
+
+	closedCh chan sfu.Subscriber
+}
+
+func (l *subscriberClosedListener) SubscriberClosed(subscriber sfu.Subscriber) {
+	l.closedCh <- subscriber
+}
+
+// The listener must be notified with the subscriber it knows and the remote
+// publisher must be released if a remote subscriber is closed by the SFU.
+func testRemoteSubscriberClosed(t *testing.T, trigger func(ctx context.Context, sub *janusRemoteSubscriber)) {
+	require := require.New(t)
+	assert := assert.New(t)
+
+	mcu, gateway := newMcuJanusForTesting(t)
+	gateway.RegisterHandlers(newRemotePublisherHandlers(assert))
+
+	ctx, cancel := context.WithTimeout(t.Context(), testTimeout)
+	defer cancel()
+
+	pubListener := NewTestMcuListener("publisher-id")
+	controller := &TestMcuController{
+		id: pubListener.id,
+	}
+	pub, err := mcu.NewRemotePublisher(ctx, pubListener, controller, sfu.StreamTypeVideo)
+	require.NoError(err)
+
+	listener := &subscriberClosedListener{
+		TestMcuListener: NewTestMcuListener("subscriber-id"),
+		closedCh:        make(chan sfu.Subscriber, 10),
+	}
+	sub, err := mcu.NewRemoteSubscriber(ctx, listener, pub)
+	require.NoError(err)
+	// The remote publisher is only used by the subscriber.
+	pub.Close(ctx)
+
+	subscriber, ok := sub.(*janusRemoteSubscriber)
+	require.True(ok)
+	trigger(ctx, subscriber)
+
+	select {
+	case closed := <-listener.closedCh:
+		assert.Same(sub, closed)
+	case <-ctx.Done():
+		require.NoError(ctx.Err())
+	}
+
+	released := assert.Eventually(func() bool {
+		mcu.mu.Lock()
+		defer mcu.mu.Unlock()
+		return len(mcu.remotePublishers) == 0
+	}, time.Second, time.Millisecond, "remote publisher was not released")
+	if !released {
+		sub.Close(ctx)
+	}
+	// The lock is held until the remote publisher is closed completely.
+	remote := pub.(*janusRemotePublisher)
+	remote.mu.Lock()
+	assert.Nil(remote.JanusHandle())
+	remote.mu.Unlock()
+	if released {
+		assert.Empty(listener.closedCh, "listener was notified multiple times")
+	}
+}
+
+func requestOfferWithError(ctx context.Context, t *testing.T, sub sfu.Subscriber) {
+	ch := make(chan error, 1)
+	sub.SendMessage(ctx, nil, &api.MessageClientMessageData{
+		Type:     "requestoffer",
+		RoomType: "video",
+	}, func(err error, _ api.StringMap) {
+		ch <- err
+	})
+	assert.Error(t, <-ch)
+}
+
+func Test_JanusRemoteSubscriberClosedHangup(t *testing.T) {
+	t.Parallel()
+	testRemoteSubscriberClosed(t, func(ctx context.Context, sub *janusRemoteSubscriber) {
+		sub.JanusHandle().Events <- &janus.HangupMsg{
+			Reason: "test",
+		}
+	})
+}
+
+func Test_JanusRemoteSubscriberClosedNoSuchRoom(t *testing.T) {
+	t.Parallel()
+	testRemoteSubscriberClosed(t, func(ctx context.Context, sub *janusRemoteSubscriber) {
+		requestOfferWithError(ctx, t, sub)
+	})
+}
+
+func Test_JanusRemoteSubscriberClosedAlreadyJoinedAttachError(t *testing.T) {
+	t.Parallel()
+	testRemoteSubscriberClosed(t, func(ctx context.Context, sub *janusRemoteSubscriber) {
+		requestOfferWithError(ctx, t, sub)
+	})
 }
