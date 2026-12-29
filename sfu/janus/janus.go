@@ -481,10 +481,8 @@ func (m *janusSFU) doReconnect(ctx context.Context) {
 	m.logger.Println("Reconnection to Janus gateway successful")
 	m.mu.Lock()
 	clear(m.publishers)
-	for _, c := range m.publisherCreated {
-		c.cond.Broadcast()
-	}
-	clear(m.publisherCreated)
+	// Keep pending getPublisher calls registered across reconnects. They
+	// still need to be notified when the publisher becomes available.
 	m.publisherConnected.Reset()
 	m.reconnectInterval = initialReconnectInterval
 	m.mu.Unlock()
@@ -921,7 +919,6 @@ func (m *janusSFU) notifyPublisherCreated(id api.PublicSessionId, streamType sfu
 	m.publishers[key] = client
 	if c, found := m.publisherCreated[key]; found {
 		c.cond.Broadcast()
-		delete(m.publisherCreated, key)
 	}
 }
 
@@ -951,6 +948,9 @@ func (m *janusSFU) getPublisher(ctx context.Context, publisher api.PublicSession
 	c.ref++
 
 	stop := context.AfterFunc(ctx, func() {
+		// Serialize with the context check and Cond.Wait to avoid a lost wakeup.
+		m.mu.Lock()
+		defer m.mu.Unlock()
 		c.cond.Broadcast()
 	})
 	defer stop()
