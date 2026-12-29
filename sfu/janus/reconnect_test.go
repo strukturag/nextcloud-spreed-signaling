@@ -4,6 +4,7 @@ package janus
 
 import (
 	"context"
+	"sync"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -131,6 +132,36 @@ func Test_JanusReconnectSubscriberClosedDuringLookup(t *testing.T) {
 	})
 }
 
+func registerConfigureHandler(gateway *janustest.JanusGateway) {
+	gateway.RegisterHandlers(map[string]janustest.JanusHandler{
+		"configure": func(room *janustest.JanusRoom, body, jsep api.StringMap) (any, *janus.ErrorMsg) {
+			return &janus.EventMsg{
+				Jsep: api.StringMap{
+					"type": "answer",
+					"sdp":  mock.MockSdpAnswerAudioAndVideo,
+				},
+			}, nil
+		},
+	})
+}
+
+func sendPublisherOffer(t *testing.T, pub *janusPublisher) {
+	t.Helper()
+	offer := &api.MessageClientMessageData{
+		Type:     "offer",
+		RoomType: "video",
+		Payload: api.StringMap{
+			"sdp": mock.MockSdpOfferAudioAndVideo,
+		},
+	}
+	require.NoError(t, offer.CheckValid())
+	published := make(chan error, 1)
+	pub.SendMessage(t.Context(), nil, offer, func(err error, _ api.StringMap) {
+		published <- err
+	})
+	require.NoError(t, <-published)
+}
+
 func Test_JanusReconnectSubscriberAlreadyJoined(t *testing.T) {
 	t.Parallel()
 
@@ -160,16 +191,7 @@ func Test_JanusReconnectSubscriberAlreadyJoined(t *testing.T) {
 			t.Parallel()
 			synctest.Test(t, func(t *testing.T) {
 				m, gateway := newMcuJanusForTesting(t)
-				gateway.RegisterHandlers(map[string]janustest.JanusHandler{
-					"configure": func(room *janustest.JanusRoom, body, jsep api.StringMap) (any, *janus.ErrorMsg) {
-						return &janus.EventMsg{
-							Jsep: api.StringMap{
-								"type": "answer",
-								"sdp":  mock.MockSdpAnswerAudioAndVideo,
-							},
-						}, nil
-					},
-				})
+				registerConfigureHandler(gateway)
 				ctx := t.Context()
 				pub := newReconnectPublisher(t, m)
 				client, err := m.NewSubscriber(ctx, NewTestMcuListener("viewer"), pub.id, pub.streamType, &TestMcuInitiator{country: "DE"})
@@ -199,19 +221,7 @@ func Test_JanusReconnectSubscriberAlreadyJoined(t *testing.T) {
 
 				replacement := newReconnectPublisher(t, m)
 				defer replacement.Close(ctx)
-				offer := &api.MessageClientMessageData{
-					Type:     "offer",
-					RoomType: "video",
-					Payload: api.StringMap{
-						"sdp": mock.MockSdpOfferAudioAndVideo,
-					},
-				}
-				require.NoError(t, offer.CheckValid())
-				published := make(chan error, 1)
-				replacement.SendMessage(ctx, nil, offer, func(err error, _ api.StringMap) {
-					published <- err
-				})
-				require.NoError(t, <-published)
+				sendPublisherOffer(t, replacement)
 				require.NoError(t, <-joined)
 
 				current := sub.JanusHandle()
@@ -226,6 +236,99 @@ func Test_JanusReconnectSubscriberAlreadyJoined(t *testing.T) {
 				replacement.stats.mu.Unlock()
 				require.True(t, connected, "event on the new handle was discarded")
 			})
+		})
+	}
+}
+
+// closeHookStats runs a function when a subscriber closes its handle.
+type closeHookStats struct {
+	once sync.Once
+	hook func()
+}
+
+func (s *closeHookStats) IncSubscriber(streamType sfu.StreamType) {}
+
+func (s *closeHookStats) DecSubscriber(streamType sfu.StreamType) {
+	s.once.Do(s.hook)
+}
+
+// A subscriber must not send "join" requests in a loop if it was notified while
+// re-joining but the current publisher is not sending yet.
+func Test_JanusSubscriberAlreadyJoinedWaitForPublisher(t *testing.T) {
+	t.Parallel()
+
+	testcases := []struct {
+		name string
+		// The publisher was connected before the subscriber re-joins.
+		connected bool
+		// The connection to Janus is reset while the subscriber re-joins.
+		reconnect bool
+	}{
+		{
+			name:      "PublisherReplaced",
+			connected: true,
+		},
+		{
+			name:      "Reconnect",
+			reconnect: true,
+		},
+	}
+
+	for _, tc := range testcases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			// Doesn't use "synctest" as its clock would never advance while
+			// requests are sent in a loop, so the test could not fail.
+			m, gateway := newMcuJanusForTesting(t)
+			registerConfigureHandler(gateway)
+			ctx, cancel := context.WithTimeout(t.Context(), testTimeout)
+			defer cancel()
+
+			pub := newReconnectPublisher(t, m)
+			if tc.connected {
+				waiter, release := m.newPublisherConnectedWaiter(pub.id, pub.streamType)
+				defer release()
+				sendPublisherOffer(t, pub)
+				require.NoError(t, waiter.Wait(ctx))
+			}
+
+			// The hook is called by the re-join before it looks up the publisher.
+			closed := make(chan struct{})
+			m.SetStats(&closeHookStats{
+				hook: func() {
+					defer close(closed)
+					pub.Close(context.Background())
+					if tc.reconnect {
+						m.doReconnect(context.Background())
+					}
+				},
+			})
+
+			client, err := m.NewSubscriber(ctx, NewTestMcuListener("viewer"), pub.id, pub.streamType, &TestMcuInitiator{country: "DE"})
+			require.NoError(t, err)
+			defer client.Close(context.Background())
+
+			joined := make(chan error, 1)
+			client.SendMessage(ctx, nil, &api.MessageClientMessageData{
+				Type:     "requestoffer",
+				RoomType: "video",
+			}, func(err error, _ api.StringMap) {
+				joined <- err
+			})
+			<-closed
+
+			replacement := newReconnectPublisher(t, m)
+			defer replacement.Close(context.Background())
+
+			// Expected are the initial request, the one on the new handle and one
+			// retry because of the notification that was received while re-joining.
+			time.Sleep(100 * time.Millisecond)
+			require.LessOrEqual(t, gateway.JoinCount(), 3)
+
+			sendPublisherOffer(t, replacement)
+			require.NoError(t, <-joined)
+			require.LessOrEqual(t, gateway.JoinCount(), 4)
 		})
 	}
 }

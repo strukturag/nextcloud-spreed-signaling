@@ -124,6 +124,14 @@ func (g *JanusGateway) RegisterHandlers(handlers map[string]JanusHandler) {
 	maps.Copy(g.handlers, handlers)
 }
 
+// JoinCount returns the number of "join" requests of subscribers. They are only
+// counted for tests that simulate errors while joining.
+func (g *JanusGateway) JoinCount() int {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	return g.joinCount
+}
+
 func (g *JanusGateway) Info(ctx context.Context) (*janus.InfoMsg, error) {
 	return &janus.InfoMsg{
 		Name:          "TestJanus",

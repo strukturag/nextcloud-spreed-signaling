@@ -313,7 +313,9 @@ func (p *janusSubscriber) joinRoom(ctx context.Context, stream *streamSelection,
 	}
 
 	waiter, stop := p.mcu.newPublisherConnectedWaiter(p.publisher, p.streamType)
-	defer stop()
+	defer func() {
+		stop()
+	}()
 
 	loggedNotPublishingYet := false
 
@@ -432,6 +434,11 @@ retry:
 				callback(err, nil)
 				return
 			}
+			// A notified waiter never blocks again, so a new one is required in
+			// case the publisher is still not sending. It must be created before
+			// joining again to not miss a publisher connecting in the meantime.
+			stop()
+			waiter, stop = p.mcu.newPublisherConnectedWaiter(p.publisher, p.streamType)
 			p.logger.Printf("Retry subscribing %s from %s", p.streamType, p.publisher)
 			goto retry
 		default:
