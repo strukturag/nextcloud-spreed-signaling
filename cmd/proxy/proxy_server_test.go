@@ -57,6 +57,9 @@ import (
 	"github.com/strukturag/nextcloud-spreed-signaling/v2/mock"
 	"github.com/strukturag/nextcloud-spreed-signaling/v2/proxy"
 	"github.com/strukturag/nextcloud-spreed-signaling/v2/sfu"
+	sfujanus "github.com/strukturag/nextcloud-spreed-signaling/v2/sfu/janus"
+	"github.com/strukturag/nextcloud-spreed-signaling/v2/sfu/janus/janus"
+	janustest "github.com/strukturag/nextcloud-spreed-signaling/v2/sfu/janus/test"
 	"github.com/strukturag/nextcloud-spreed-signaling/v2/talk"
 )
 
@@ -2768,4 +2771,146 @@ func TestProxyReloadCountry(t *testing.T) {
 	config.RemoveOption("app", "country")
 	proxy.reloadCountry(config)
 	assert.Empty(getCountry())
+}
+
+// JanusRemoteTestMCU uses a Janus SFU but doesn't connect to the remote proxy.
+type JanusRemoteTestMCU struct {
+	sfu.SFU
+	sfu.RemoteSfu
+}
+
+type streamsRemotePublisherController struct {
+	existingRemotePublisherController
+}
+
+func (c *streamsRemotePublisherController) GetStreams(ctx context.Context) ([]sfu.PublisherStream, error) {
+	return []sfu.PublisherStream{
+		{
+			Mid:   "0",
+			Type:  "audio",
+			Codec: "opus",
+		},
+	}, nil
+}
+
+func (m *JanusRemoteTestMCU) NewRemotePublisher(ctx context.Context, listener sfu.Listener, controller sfu.RemotePublisherController, streamType sfu.StreamType) (sfu.RemotePublisher, error) {
+	return m.RemoteSfu.NewRemotePublisher(ctx, listener, &streamsRemotePublisherController{
+		existingRemotePublisherController{
+			publisherId: controller.PublisherId(),
+		},
+	}, streamType)
+}
+
+func TestProxyRemoteSubscriberRoomDestroyed(t *testing.T) {
+	t.Parallel()
+	assert := assert.New(t)
+	require := require.New(t)
+	proxyServer, key, server := newProxyServerForTest(t)
+
+	gateway := janustest.NewJanusGateway(t)
+	gateway.RegisterHandlers(map[string]janustest.JanusHandler{
+		"add_remote_publisher": func(room *janustest.JanusRoom, body, jsep api.StringMap) (any, *janus.ErrorMsg) {
+			return &janus.SuccessMsg{
+				PluginData: janus.PluginData{
+					Plugin: "janus.plugin.videoroom",
+					Data: api.StringMap{
+						"id":        12345,
+						"port":      10000,
+						"rtcp_port": 10001,
+					},
+				},
+			}, nil
+		},
+		"remove_remote_publisher": func(room *janustest.JanusRoom, body, jsep api.StringMap) (any, *janus.ErrorMsg) {
+			return &janus.SuccessMsg{
+				PluginData: janus.PluginData{
+					Plugin: "janus.plugin.videoroom",
+					Data:   api.StringMap{},
+				},
+			}, nil
+		},
+	})
+	mcuCtx := log.NewLoggerContext(t.Context(), logtest.NewLoggerForTest(t))
+	mcu, err := sfujanus.NewJanusSFUWithGateway(mcuCtx, gateway, goconf.NewConfigFile())
+	require.NoError(err)
+	require.NoError(mcu.Start(mcuCtx))
+	t.Cleanup(mcu.Stop)
+	proxyServer.mcu = &JanusRemoteTestMCU{
+		SFU:       mcu,
+		RemoteSfu: mcu.(sfu.RemoteSfu),
+	}
+	// Unused but must be set so remote subscribing works
+	proxyServer.remoteToken.Store(&remoteToken{
+		id:  "token",
+		key: key,
+	})
+	proxyServer.remoteHostname.Store(new("test-hostname"))
+
+	ctx, cancel := context.WithTimeout(context.Background(), testTimeout)
+	defer cancel()
+
+	client := NewProxyTestClient(ctx, t, server.URL)
+	defer client.CloseWithBye()
+
+	require.NoError(client.SendHello(key))
+
+	if hello, err := client.RunUntilHello(ctx); assert.NoError(err) {
+		assert.NotEmpty(hello.Hello.SessionId, "%+v", hello)
+	}
+
+	_, err = client.RunUntilLoad(ctx, 0)
+	assert.NoError(err)
+
+	publisherId := api.PublicSessionId("the-publisher-id")
+	claims := &proxy.TokenClaims{
+		RegisteredClaims: jwt.RegisteredClaims{
+			IssuedAt: jwt.NewNumericDate(time.Now().Add(-maxTokenAge / 2)),
+			Issuer:   TokenIdForTest,
+			Subject:  string(publisherId),
+		},
+	}
+	token := jwt.NewWithClaims(jwt.SigningMethodRS256, claims)
+	tokenString, err := token.SignedString(key)
+	require.NoError(err)
+
+	require.NoError(client.WriteJSON(&proxy.ClientMessage{
+		Id:   "2345",
+		Type: "command",
+		Command: &proxy.CommandClientMessage{
+			Type:        "create-subscriber",
+			StreamType:  sfu.StreamTypeVideo,
+			PublisherId: publisherId,
+			RemoteUrl:   "https://remote-hostname",
+			RemoteToken: tokenString,
+		},
+	}))
+
+	message, err := client.RunUntilMessage(ctx)
+	require.NoError(err)
+	require.NoError(checkMessageType(message, "command"))
+	clientId := message.Command.Id
+	require.NotEmpty(clientId)
+	assert.True(proxyServer.HasClients())
+
+	// The gateway sends a "destroyed" event after the subscriber has joined.
+	require.NoError(client.WriteJSON(&proxy.ClientMessage{
+		Id:   "3456",
+		Type: "payload",
+		Payload: &proxy.PayloadClientMessage{
+			Type:     "requestoffer",
+			ClientId: clientId,
+		},
+	}))
+
+	for {
+		message, err := client.RunUntilMessage(ctx)
+		require.NoError(err, "no event received that the subscriber was closed")
+		if message.Type == "event" && message.Event.Type == "subscriber-closed" {
+			assert.Equal(clientId, message.Event.ClientId)
+			break
+		}
+	}
+
+	assert.Nil(proxyServer.GetClient(clientId))
+	assert.False(proxyServer.HasClients())
 }

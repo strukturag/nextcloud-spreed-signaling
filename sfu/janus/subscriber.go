@@ -47,11 +47,28 @@ type janusSubscriber struct {
 	// Returns the new handle and the room id to (re-)join.
 	attachHandle func(ctx context.Context) (*janus.Handle, uint64, error)
 
+	// self, when non-nil, is the subscriber that was returned to the listener
+	// and must be passed to its callbacks. Remote subscribers set it, as they
+	// embed this object and would not be recognized by the listener otherwise.
+	self sfu.Subscriber
+
+	// releaseRemote, when non-nil, releases the remote publisher used by this
+	// subscriber. Set by remote subscribers.
+	releaseRemote func(ctx context.Context)
+
 	// The following fields are only accessed from the run loop.
 	requestedSubstream int
 	currentSubstream   int
 	heldSubstream      int
 	holdGeneration     uint64
+}
+
+func (p *janusSubscriber) listenerSubscriber() sfu.Subscriber {
+	if p.self != nil {
+		return p.self
+	}
+
+	return p
 }
 
 func (p *janusSubscriber) Publisher() api.PublicSessionId {
@@ -322,8 +339,24 @@ func (p *janusSubscriber) Close(ctx context.Context) {
 		p.mcu.SubscriberDisconnected(p.Id(), p.publisher, p.streamType)
 	}
 	p.mcu.unregisterClient(p)
-	p.listener.SubscriberClosed(p)
+	p.listener.SubscriberClosed(p.listenerSubscriber())
 	p.janusClient.Close(ctx)
+}
+
+// closeFailed closes the subscriber after joining the room has failed. The
+// remote publisher (if any) is released asynchronously, as this could involve
+// requests to another proxy which must not delay notifying about the error.
+func (p *janusSubscriber) closeFailed() {
+	p.Close(context.Background())
+
+	if p.releaseRemote != nil {
+		p.mcu.pendingCloses.Go(func() {
+			ctx, cancel := context.WithTimeout(context.Background(), p.mcu.settings.Timeout())
+			defer cancel()
+
+			p.releaseRemote(ctx)
+		})
+	}
 }
 
 func (p *janusSubscriber) joinRoom(ctx context.Context, stream *streamSelection, callback func(error, api.StringMap)) {
@@ -405,8 +438,7 @@ retry:
 			if err != nil {
 				// Reconnection didn't work, need to unregister/remove subscriber
 				// so a new object will be created if the request is retried.
-				p.mcu.unregisterClient(p)
-				p.listener.SubscriberClosed(p)
+				p.closeFailed()
 				callback(fmt.Errorf("already connected as subscriber for %s, error during re-joining: %s", p.streamType, err), nil)
 				return
 			}
@@ -425,7 +457,7 @@ retry:
 			p.handleId.Store(handle.Id)
 			p.roomId = roomId
 			p.sid = strconv.FormatUint(handle.Id, 10)
-			p.listener.SubscriberSidUpdated(p)
+			p.listener.SubscriberSidUpdated(p.listenerSubscriber())
 			p.closeChan = make(chan struct{}, 1)
 			p.mcu.stats.IncSubscriber(p.streamType)
 			// The event loop is started when joinRoom returns, see above.
@@ -438,7 +470,7 @@ retry:
 			switch error_code {
 			case janus.JANUS_VIDEOROOM_ERROR_NO_SUCH_ROOM:
 				p.logger.Printf("Publisher %s not created yet for %s, not joining room %d as subscriber", p.publisher, p.streamType, p.roomId)
-				p.Close(context.Background())
+				p.closeFailed()
 				callback(fmt.Errorf("Publisher %s not created yet for %s", p.publisher, p.streamType), nil)
 				return
 			case janus.JANUS_VIDEOROOM_ERROR_NO_SUCH_FEED:
@@ -451,7 +483,7 @@ retry:
 			}
 
 			if err := waiter.Wait(ctx); err != nil {
-				p.Close(context.Background())
+				p.closeFailed()
 				callback(err, nil)
 				return
 			}

@@ -125,8 +125,11 @@ func (p *janusRemoteSubscriber) NotifyReconnected() {
 
 func (p *janusRemoteSubscriber) Close(ctx context.Context) {
 	p.janusSubscriber.Close(ctx)
+	p.releaseRemotePublisher(context.Background())
+}
 
+func (p *janusRemoteSubscriber) releaseRemotePublisher(ctx context.Context) {
 	if remote := p.remote.Swap(nil); remote != nil {
-		remote.Close(context.Background())
+		remote.Close(ctx)
 	}
 }

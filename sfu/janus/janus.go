@@ -1306,6 +1306,8 @@ func (m *janusSFU) NewRemoteSubscriber(ctx context.Context, listener sfu.Listene
 	client.janusClient.handleSlowLink = client.handleSlowLink
 	client.janusClient.handleMedia = client.handleMedia
 	client.attachHandle = client.attachRemoteHandle
+	client.self = client
+	client.releaseRemote = client.releaseRemotePublisher
 	m.registerClient(client)
 	go client.run(handle, client.closeChan)
 	m.stats.IncSubscriber(publisher.StreamType())
