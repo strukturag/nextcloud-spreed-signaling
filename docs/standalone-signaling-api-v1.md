@@ -807,6 +807,16 @@ in the call. In that case the participant information will contain properties
 for both the signaling session id (`sessionId`) and the Nextcloud session id
 (`nextcloudSessionId`).
 
+If a participant leaves the room without leaving the call before, e.g. because
+the session expired or was replaced by a new one, the list will contain an entry
+with the `sessionId` of the participant and `inCall` set to `0`. Clients must no
+longer show the participant in the call in this case.
+
+After joining a room, a client will not receive this event until the server
+knows if the client itself is in the call or the `incallstatetimeout` configured
+in section `sessions` has passed (30 seconds by default). A client that joins the
+call will always be included in the first event it receives.
+
 
 ### All participants "incall" changed events
 

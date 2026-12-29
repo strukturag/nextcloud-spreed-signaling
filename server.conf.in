@@ -72,6 +72,14 @@ hashkey = the-secret-for-session-checksums
 # work.
 blockkey = -encryption-key-
 
+# Sessions that join a room are not notified about participants in the call
+# until it is known if they are in the call themselves. This prevents clients
+# from leaving a call they are about to join again, e.g. after the server was
+# restarted. Sessions that don't join the call are notified after this timeout
+# (in seconds).
+# Set to 0 to always notify immediately.
+#incallstatetimeout = 30
+
 [clients]
 # Shared secret for connections from internal clients. This must be the same
 # value as configured in the respective internal services.

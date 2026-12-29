@@ -238,6 +238,12 @@ func easyjsonC1cedd36DecodeGithubComStrukturagNextcloudSpreedSignalingV2AsyncEve
 			} else {
 				out.LeftTime = int64(in.Int64())
 			}
+		case "incall":
+			if in.IsNull() {
+				in.Skip()
+			} else {
+				out.InCall = bool(in.Bool())
+			}
 		default:
 			in.SkipRecursive()
 		}
@@ -271,6 +277,11 @@ func easyjsonC1cedd36EncodeGithubComStrukturagNextcloudSpreedSignalingV2AsyncEve
 		const prefix string = ",\"lefttime\":"
 		out.RawString(prefix)
 		out.Int64(int64(in.LeftTime))
+	}
+	if in.InCall {
+		const prefix string = ",\"incall\":"
+		out.RawString(prefix)
+		out.Bool(bool(in.InCall))
 	}
 	out.RawByte('}')
 }

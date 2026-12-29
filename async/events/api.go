@@ -68,6 +68,8 @@ type AsyncRoomMessage struct {
 
 	// Time (in nanoseconds) when the session left the room ("sessionleft").
 	LeftTime int64 `json:"lefttime,omitempty"`
+	// Set if the session was in the call when it left the room ("sessionleft").
+	InCall bool `json:"incall,omitempty"`
 }
 
 type AsyncRoomRestriction struct {

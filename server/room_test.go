@@ -699,11 +699,10 @@ func TestRoom_InCallAllLeave(t *testing.T) {
 	}
 
 	client2.CloseWithBye()
-	if msg, ok := client1.RunUntilMessage(ctx); ok {
-		client1.checkMessageRoomLeave(msg, hello2.Hello)
-	}
+	// The internal session was in the call until it left the room.
+	client1.RunUntilLeftWhileInCall(ctx, hello2.Hello.SessionId)
 
-	// No other messages will be sent after the "leave".
+	// No other messages will be sent afterwards.
 	ctx2, cancel2 := context.WithTimeout(ctx, 200*time.Millisecond)
 	defer cancel2()
 

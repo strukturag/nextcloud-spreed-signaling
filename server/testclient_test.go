@@ -947,6 +947,39 @@ func (c *TestClient) RunUntilLeft(ctx context.Context, hello *api.HelloServerMes
 	return ok && c.checkMessageRoomLeave(message, hello)
 }
 
+// RunUntilLeftWhileInCall waits for the messages that are sent if a session leaves the
+// room without leaving the call before. The order of the messages is not specified.
+// Messages that were received before can be passed.
+func (c *TestClient) RunUntilLeftWhileInCall(ctx context.Context, sessionId api.PublicSessionId, received ...*api.ServerMessage) bool {
+	for len(received) < 2 {
+		message, ok := c.RunUntilMessage(ctx)
+		if !ok {
+			return false
+		}
+
+		received = append(received, message)
+	}
+
+	leave, update := received[0], received[1]
+	if update.Type == "event" && update.Event.Target == "room" {
+		leave, update = update, leave
+	}
+	return c.assert.Len(received, 2, "Received unexpected messages: %+v", received) &&
+		c.checkMessageRoomLeaveSession(leave, sessionId) &&
+		c.checkMessageLeftCall(update, sessionId)
+}
+
+func (c *TestClient) checkMessageLeftCall(message *api.ServerMessage, sessionId api.PublicSessionId) bool {
+	update, ok := checkMessageParticipantsInCall(c.t, message)
+	if !ok {
+		return false
+	}
+
+	user, found := api.UserDataList(update.Users).Map()[sessionId]
+	return c.assert.True(found, "expected session %s in %+v", sessionId, message) &&
+		c.assert.EqualValues(FlagDisconnected, user["inCall"], "invalid in-call state in %+v", message)
+}
+
 func checkMessageRoomlistUpdate(t *testing.T, message *api.ServerMessage) (*api.RoomEventServerMessage, bool) {
 	assert := assert.New(t)
 	if !checkMessageType(t, message, "event") ||

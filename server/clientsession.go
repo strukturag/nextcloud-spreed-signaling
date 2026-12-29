@@ -210,6 +210,15 @@ type ClientSession struct {
 	trackedSessionsOverflow bool
 	// +checklocks:filterDuplicateLock
 	lastMembershipTimesPrune time.Time
+	// Set while it is not known if the session is in the call of its room.
+	// +checklocks:filterDuplicateLock
+	waitingForInCallState bool
+	// Set if an update of the participants was skipped while waiting.
+	// +checklocks:filterDuplicateLock
+	skippedParticipantsUpdate bool
+	// Participants that left the call according to the skipped updates.
+	// +checklocks:filterDuplicateLock
+	skippedLeftParticipants api.UserDataMap
 
 	responseHandlersLock sync.Mutex
 	// +checklocks:responseHandlersLock
@@ -449,6 +458,11 @@ func (s *ClientSession) onRoomSet(hasRoom bool, joinTime time.Time) {
 	s.trackedSessionsSize = 0
 	s.trackedSessionsOverflow = false
 	s.lastMembershipTimesPrune = time.Time{}
+	if !hasRoom {
+		// Updates of federated rooms are held back by the remote server.
+		s.waitingForInCallState = false
+		s.skippedLeftParticipants = nil
+	}
 }
 
 func (s *ClientSession) GetFederationClient() *FederationClient {
@@ -1966,6 +1980,122 @@ func (s *ClientSession) filterDuplicateFlags(message *api.RoomFlagsServerMessage
 	return false
 }
 
+// startWaitForInCallState holds back updates of the participants until it is known if
+// the session is in the call.
+//
+// Newer versions of Talk only send participants that changed, so nothing is known about a
+// session until it joins or leaves the call. After a server was restarted, all clients that
+// were in the call join the room and the call again at about the same time. A client that
+// receives an update without itself before its own change was processed assumes that it has
+// been removed from the call and leaves it.
+func (s *ClientSession) startWaitForInCallState() {
+	s.filterDuplicateLock.Lock()
+	defer s.filterDuplicateLock.Unlock()
+
+	s.waitingForInCallState = true
+	s.skippedParticipantsUpdate = false
+	s.skippedLeftParticipants = nil
+}
+
+// skipParticipantsUpdate returns true if the update must not be sent to the session yet.
+// Nothing gets lost, updates always contain everybody that is in the call and participants
+// that left the call are added to the next update.
+func (s *ClientSession) skipParticipantsUpdate(update *api.RoomEventServerMessage) bool {
+	s.filterDuplicateLock.Lock()
+	defer s.filterDuplicateLock.Unlock()
+
+	if !s.waitingForInCallState {
+		return false
+	} else if !hasInCallState(update, s.PublicId()) {
+		s.skippedParticipantsUpdate = true
+		for _, user := range update.Changed {
+			sessionId, found := user.SessionId()
+			if _, changed := user["inCall"]; !found || !changed {
+				continue
+			}
+
+			if isUserInCall(user) {
+				delete(s.skippedLeftParticipants, sessionId)
+			} else {
+				if s.skippedLeftParticipants == nil {
+					s.skippedLeftParticipants = make(api.UserDataMap)
+				}
+				s.skippedLeftParticipants[sessionId] = user
+			}
+		}
+		return true
+	}
+
+	s.waitingForInCallState = false
+	return false
+}
+
+// getChangedParticipants returns the changed participants of an update that will be sent to
+// the session, including the ones that left the call while updates were skipped.
+func (s *ClientSession) getChangedParticipants(update *api.RoomEventServerMessage) api.UserDataList {
+	s.filterDuplicateLock.Lock()
+	defer s.filterDuplicateLock.Unlock()
+
+	left := s.skippedLeftParticipants
+	s.skippedLeftParticipants = nil
+	if len(left) == 0 || update.All {
+		return update.Changed
+	}
+
+	for _, user := range update.Changed {
+		if sessionId, found := user.SessionId(); found {
+			delete(left, sessionId)
+		}
+	}
+	return slices.Concat(update.Changed, left.Users())
+}
+
+// hasInCallState checks if the update tells whether the given session is in the call.
+func hasInCallState(update *api.RoomEventServerMessage, sessionId api.PublicSessionId) bool {
+	if update.All {
+		return true
+	}
+
+	isSession := func(user api.UserData) bool {
+		id, found := user.SessionId()
+		if !found || id != sessionId {
+			return false
+		}
+
+		_, ok := IsInCall(user["inCall"])
+		return ok
+	}
+	return slices.ContainsFunc(update.Changed, isSession) || slices.ContainsFunc(update.Users, isSession)
+}
+
+// onInCallStateTimeout is called if the session joined its room some time ago.
+func (s *ClientSession) onInCallStateTimeout() {
+	// Events of the room are also processed there, so the order of updates is kept.
+	s.asyncQueue.Execute(func() {
+		if !s.stopWaitForInCallState() {
+			return
+		}
+
+		if room := s.GetRoom(); room != nil {
+			room.notifyNotInCall(s)
+		}
+	})
+}
+
+// stopWaitForInCallState returns true if the session must be notified about the current
+// participants.
+func (s *ClientSession) stopWaitForInCallState() bool {
+	s.filterDuplicateLock.Lock()
+	defer s.filterDuplicateLock.Unlock()
+
+	if !s.waitingForInCallState {
+		return false
+	}
+
+	s.waitingForInCallState = false
+	return s.skippedParticipantsUpdate
+}
+
 func (s *ClientSession) filterMessage(message *api.ServerMessage, sendTime time.Time) (*api.ServerMessage, []*api.ServerMessage) {
 	switch message.Type {
 	case "event":
@@ -1974,7 +2104,12 @@ func (s *ClientSession) filterMessage(message *api.ServerMessage, sendTime time.
 			switch message.Event.Type {
 			case "update":
 				m := message.Event.Update
-				if len(m.Changed) == 0 {
+				if s.skipParticipantsUpdate(m) {
+					return nil, nil
+				}
+
+				changed := s.getChangedParticipants(m)
+				if len(changed) == 0 {
 					break
 				}
 
@@ -1988,7 +2123,7 @@ func (s *ClientSession) filterMessage(message *api.ServerMessage, sendTime time.
 				// The same message might be sent to multiple sessions concurrently,
 				// so create unique copy of message for only this client.
 				merged := slices.Clone(m.Users)
-				for _, entry := range m.Changed {
+				for _, entry := range changed {
 					if sid, found := entry.SessionId(); found && users[sid] {
 						continue
 					}

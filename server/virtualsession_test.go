@@ -217,9 +217,7 @@ func TestVirtualSession(t *testing.T) {
 	}
 	require.NoError(clientInternal.WriteJSON(msgRemove))
 
-	if msg5, ok := client.RunUntilMessage(ctx); ok {
-		client.checkMessageRoomLeaveSession(msg5, sessionId)
-	}
+	client.RunUntilLeftWhileInCall(ctx, sessionId)
 }
 
 func TestVirtualSessionActorInformation(t *testing.T) {
@@ -402,9 +400,7 @@ func TestVirtualSessionActorInformation(t *testing.T) {
 	}
 	require.NoError(clientInternal.WriteJSON(msgRemove))
 
-	if msg5, ok := client.RunUntilMessage(ctx); ok {
-		client.checkMessageRoomLeaveSession(msg5, sessionId)
-	}
+	client.RunUntilLeftWhileInCall(ctx, sessionId)
 }
 
 func checkHasEntryWithInCall(t *testing.T, message *api.RoomEventServerMessage, sessionId api.PublicSessionId, entryType string, inCall int) bool {
@@ -700,9 +696,7 @@ func TestVirtualSessionCleanup(t *testing.T) {
 	// The virtual sessions are closed when the parent session is deleted.
 	clientInternal.CloseWithBye()
 
-	if msg2, ok := client.RunUntilMessage(ctx); ok {
-		client.checkMessageRoomLeaveSession(msg2, sessionId)
-	}
+	client.RunUntilLeftWhileInCall(ctx, sessionId)
 }
 
 func TestVirtualSessionNoDuplicateRoomEvents(t *testing.T) {
