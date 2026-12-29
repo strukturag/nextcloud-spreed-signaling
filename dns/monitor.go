@@ -166,7 +166,8 @@ type Monitor struct {
 	stopFunc func()
 	stopped  chan struct{}
 
-	mu        sync.RWMutex
+	mu sync.RWMutex
+	// +checklocks:mu
 	cond      *sync.Cond
 	hostnames map[string]*monitorEntry
 
@@ -205,7 +206,9 @@ func (m *Monitor) Start() error {
 
 func (m *Monitor) Stop() {
 	m.stopFunc()
+	m.mu.Lock()
 	m.cond.Signal()
+	m.mu.Unlock()
 	<-m.stopped
 }
 
