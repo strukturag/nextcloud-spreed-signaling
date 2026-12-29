@@ -11,8 +11,10 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/strukturag/nextcloud-spreed-signaling/v2/api"
+	"github.com/strukturag/nextcloud-spreed-signaling/v2/mock"
 	"github.com/strukturag/nextcloud-spreed-signaling/v2/sfu"
 	"github.com/strukturag/nextcloud-spreed-signaling/v2/sfu/janus/janus"
+	janustest "github.com/strukturag/nextcloud-spreed-signaling/v2/sfu/janus/test"
 )
 
 func newReconnectPublisher(t *testing.T, m *janusSFU) *janusPublisher {
@@ -127,4 +129,103 @@ func Test_JanusReconnectSubscriberClosedDuringLookup(t *testing.T) {
 			t.Fatal("a completed lookup revived a closed subscriber")
 		}
 	})
+}
+
+func Test_JanusReconnectSubscriberAlreadyJoined(t *testing.T) {
+	t.Parallel()
+
+	testcases := []struct {
+		name string
+		// Called before the subscriber closes its old handle.
+		before func(m *janusSFU, sub *janusSubscriber)
+		// Called while the subscriber waits for the publisher without a handle.
+		during func(m *janusSFU, sub *janusSubscriber)
+	}{
+		{
+			name: "MarkedBeforeClose",
+			before: func(m *janusSFU, sub *janusSubscriber) {
+				sub.markReconnecting()
+			},
+		},
+		{
+			name: "ReconnectWithoutHandle",
+			during: func(m *janusSFU, sub *janusSubscriber) {
+				m.doReconnect(context.Background())
+			},
+		},
+	}
+
+	for _, tc := range testcases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			synctest.Test(t, func(t *testing.T) {
+				m, gateway := newMcuJanusForTesting(t)
+				gateway.RegisterHandlers(map[string]janustest.JanusHandler{
+					"configure": func(room *janustest.JanusRoom, body, jsep api.StringMap) (any, *janus.ErrorMsg) {
+						return &janus.EventMsg{
+							Jsep: api.StringMap{
+								"type": "answer",
+								"sdp":  mock.MockSdpAnswerAudioAndVideo,
+							},
+						}, nil
+					},
+				})
+				ctx := t.Context()
+				pub := newReconnectPublisher(t, m)
+				client, err := m.NewSubscriber(ctx, NewTestMcuListener("viewer"), pub.id, pub.streamType, &TestMcuInitiator{country: "DE"})
+				require.NoError(t, err)
+				sub := client.(*janusSubscriber)
+				defer sub.Close(ctx)
+				old := sub.JanusHandle()
+				// Block the re-join in getPublisher until a new publisher is created.
+				pub.Close(ctx)
+
+				if tc.before != nil {
+					tc.before(m, sub)
+				}
+				joined := make(chan error, 1)
+				sub.SendMessage(ctx, nil, &api.MessageClientMessageData{
+					Type:     "requestoffer",
+					RoomType: "video",
+				}, func(err error, _ api.StringMap) {
+					joined <- err
+				})
+				synctest.Wait()
+				require.Nil(t, sub.JanusHandle())
+				if tc.during != nil {
+					tc.during(m, sub)
+					synctest.Wait()
+				}
+
+				replacement := newReconnectPublisher(t, m)
+				defer replacement.Close(ctx)
+				offer := &api.MessageClientMessageData{
+					Type:     "offer",
+					RoomType: "video",
+					Payload: api.StringMap{
+						"sdp": mock.MockSdpOfferAudioAndVideo,
+					},
+				}
+				require.NoError(t, offer.CheckValid())
+				published := make(chan error, 1)
+				replacement.SendMessage(ctx, nil, offer, func(err error, _ api.StringMap) {
+					published <- err
+				})
+				require.NoError(t, <-published)
+				require.NoError(t, <-joined)
+
+				current := sub.JanusHandle()
+				require.NotNil(t, current)
+				require.NotSame(t, old, current)
+
+				// The gateway sends a "webrtcup" event on the new handle.
+				time.Sleep(time.Second)
+				synctest.Wait()
+				replacement.stats.mu.Lock()
+				connected := replacement.stats.subscribers[sub.Id()]
+				replacement.stats.mu.Unlock()
+				require.True(t, connected, "event on the new handle was discarded")
+			})
+		})
+	}
 }

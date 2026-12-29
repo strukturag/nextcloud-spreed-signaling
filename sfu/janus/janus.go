@@ -509,7 +509,7 @@ func (m *janusSFU) notifyClientsReconnected() {
 
 	for oldHandle, client := range m.clients {
 		if subscriber, ok := client.(*janusSubscriber); ok {
-			subscriber.reconnecting.Store(true)
+			subscriber.markReconnecting()
 		}
 		go func(oldHandle uint64, client clientInterface) {
 			client.NotifyReconnected()

@@ -231,6 +231,15 @@ func (p *janusSubscriber) configureSubstream(substream int) {
 	}
 }
 
+// markReconnecting discards events until a new handle has been stored. The lock
+// makes sure this doesn't interfere with a handle being replaced concurrently.
+func (p *janusSubscriber) markReconnecting() {
+	p.mcu.mu.Lock()
+	defer p.mcu.mu.Unlock()
+
+	p.reconnecting.Store(true)
+}
+
 func (p *janusSubscriber) NotifyReconnected() {
 	previous, generation := p.reconnectState()
 	if previous == nil {
@@ -379,7 +388,13 @@ retry:
 				return
 			}
 
-			if prev := p.handle.Swap(handle); prev != nil {
+			// The new handle replaces the one of a reconnect that might have
+			// been started in the meantime, so its events must be processed.
+			p.mcu.mu.Lock()
+			prev := p.handle.Swap(handle)
+			p.reconnecting.Store(false)
+			p.mcu.mu.Unlock()
+			if prev != nil {
 				if _, err := prev.Detach(context.Background()); err != nil {
 					p.logger.Printf("Error detaching old subscriber handle %d: %s", prev.Id, err)
 				}
