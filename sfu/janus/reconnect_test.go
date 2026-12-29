@@ -332,3 +332,146 @@ func Test_JanusSubscriberAlreadyJoinedWaitForPublisher(t *testing.T) {
 		})
 	}
 }
+
+func Test_JanusReconnectPublisherAttachError(t *testing.T) {
+	t.Parallel()
+
+	const failAlways = 1000
+
+	// Reconnect while attaching the publisher fails the given number of times.
+	reconnect := func(ctx context.Context, m *janusSFU, gateway *janustest.JanusGateway, errors int) {
+		// Called after the handle of the SFU itself was attached.
+		m.SetOnConnected(func() {
+			gateway.SetAttachErrors(errors)
+		})
+		m.doReconnect(ctx)
+		synctest.Wait()
+	}
+
+	t.Run("Retry", func(t *testing.T) {
+		t.Parallel()
+		synctest.Test(t, func(t *testing.T) {
+			m, gateway := newMcuJanusForTesting(t)
+			ctx := t.Context()
+			pub := newReconnectPublisher(t, m)
+			defer pub.Close(ctx)
+			old := pub.JanusHandle()
+			dropPublisherRoom(t, pub)
+
+			reconnect(ctx, m, gateway, 2)
+			lookupCtx, cancel := context.WithTimeout(ctx, m.settings.Timeout())
+			defer cancel()
+			got, err := m.getPublisher(lookupCtx, pub.id, pub.streamType)
+			require.NoError(t, err)
+			require.Same(t, pub, got)
+			require.NotSame(t, old, pub.JanusHandle())
+			require.False(t, pub.reconnecting.Load())
+			require.False(t, pub.listener.(*TestMcuListener).closed.Load())
+		})
+	})
+
+	t.Run("Close", func(t *testing.T) {
+		t.Parallel()
+		synctest.Test(t, func(t *testing.T) {
+			m, gateway := newMcuJanusForTesting(t)
+			ctx := t.Context()
+			pub := newReconnectPublisher(t, m)
+			defer pub.Close(ctx)
+			dropPublisherRoom(t, pub)
+
+			reconnect(ctx, m, gateway, failAlways)
+			require.False(t, pub.listener.(*TestMcuListener).closed.Load())
+			time.Sleep(m.settings.Timeout())
+			synctest.Wait()
+			require.True(t, pub.listener.(*TestMcuListener).closed.Load())
+			require.Nil(t, pub.JanusHandle())
+			m.mu.Lock()
+			require.Empty(t, m.publishers)
+			require.Empty(t, m.reattaching)
+			m.mu.Unlock()
+
+			// The session can create a new publisher.
+			gateway.SetAttachErrors(0)
+			replacement := newReconnectPublisher(t, m)
+			defer replacement.Close(ctx)
+			got, err := m.getPublisher(ctx, pub.id, pub.streamType)
+			require.NoError(t, err)
+			require.Same(t, replacement, got)
+		})
+	})
+
+	t.Run("ReconnectWhileRetrying", func(t *testing.T) {
+		t.Parallel()
+		synctest.Test(t, func(t *testing.T) {
+			m, gateway := newMcuJanusForTesting(t)
+			ctx := t.Context()
+			pub := newReconnectPublisher(t, m)
+			defer pub.Close(ctx)
+			dropPublisherRoom(t, pub)
+
+			reconnect(ctx, m, gateway, failAlways)
+			time.Sleep(m.settings.Timeout() / 2)
+			gateway.SetAttachErrors(0)
+			reconnect(ctx, m, gateway, 0)
+			current := pub.JanusHandle()
+
+			// The attempts for the previous connection must not close the publisher.
+			time.Sleep(m.settings.Timeout())
+			synctest.Wait()
+			require.False(t, pub.listener.(*TestMcuListener).closed.Load())
+			require.NotNil(t, current)
+			require.Same(t, current, pub.JanusHandle())
+			require.Equal(t, m.session.Id, pub.session)
+		})
+	})
+}
+
+func Test_JanusReconnectRemoteSubscriber(t *testing.T) {
+	t.Parallel()
+	synctest.Test(t, func(t *testing.T) {
+		m, _ := newMcuJanusForTesting(t)
+		ctx := t.Context()
+		pub := newReconnectPublisher(t, m)
+		defer pub.Close(ctx)
+
+		// Only used to look up the room, the additional reference makes sure it is
+		// not closed together with the subscriber.
+		remote := &janusRemotePublisher{
+			janusPublisher: janusPublisher{
+				janusClient: janusClient{
+					mcu:        m,
+					roomId:     pub.roomId,
+					streamType: pub.streamType,
+				},
+				id: pub.id,
+			},
+		}
+		remote.addRef()
+
+		client, err := m.NewRemoteSubscriber(ctx, NewTestMcuListener("viewer"), remote)
+		require.NoError(t, err)
+		sub := client.(*janusRemoteSubscriber)
+		defer sub.Close(ctx)
+		old := sub.JanusHandle()
+		_, err = old.Detach(ctx)
+		require.NoError(t, err)
+		dropPublisherRoom(t, pub)
+
+		m.doReconnect(ctx)
+		synctest.Wait()
+		current := sub.JanusHandle()
+		require.NotNil(t, current)
+		require.NotSame(t, old, current)
+
+		// Events of the old handle are ignored, the ones of the new are processed.
+		old.Events <- &janus.DetachedMsg{}
+		synctest.Wait()
+		require.Same(t, current, sub.JanusHandle())
+		current.Events <- &janus.WebRTCUpMsg{}
+		synctest.Wait()
+		pub.stats.mu.Lock()
+		connected := pub.stats.subscribers[sub.Id()]
+		pub.stats.mu.Unlock()
+		require.True(t, connected)
+	})
+}

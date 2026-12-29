@@ -23,7 +23,6 @@ package janus
 
 import (
 	"context"
-	"strconv"
 	"sync/atomic"
 
 	"github.com/strukturag/nextcloud-spreed-signaling/v2/sfu"
@@ -110,24 +109,16 @@ func (p *janusRemoteSubscriber) attachRemoteHandle(ctx context.Context) (*janus.
 }
 
 func (p *janusRemoteSubscriber) NotifyReconnected() {
-	ctx, cancel := context.WithTimeout(context.Background(), p.mcu.settings.Timeout())
-	defer cancel()
-	handle, roomId, err := p.attachRemoteHandle(ctx)
+	reattached, err := p.reattach(p.attachRemoteHandle)
 	if err != nil {
 		// TODO(jojo): Retry?
 		p.logger.Printf("Could not reconnect remote subscriber for publisher %s: %s", p.publisher, err)
 		p.Close(context.Background())
 		return
+	} else if !reattached {
+		return
 	}
 
-	if prev := p.handle.Swap(handle); prev != nil {
-		if _, err := prev.Detach(context.Background()); err != nil {
-			p.logger.Printf("Error detaching old remote subscriber handle %d: %s", prev.Id, err)
-		}
-	}
-	p.handleId.Store(handle.Id)
-	p.roomId = roomId
-	p.sid = strconv.FormatUint(handle.Id, 10)
 	p.listener.SubscriberSidUpdated(p)
 	p.logger.Printf("Subscriber %d for publisher %s reconnected on handle %d", p.id, p.publisher, p.handleId.Load())
 }

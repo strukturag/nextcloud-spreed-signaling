@@ -240,14 +240,17 @@ func (p *janusSubscriber) markReconnecting() {
 	p.reconnecting.Store(true)
 }
 
-func (p *janusSubscriber) NotifyReconnected() {
+// reattach replaces the handle after a reconnect with one created by the given
+// function. Returns "false" without an error if the subscriber was closed or
+// got another handle in the meantime.
+func (p *janusSubscriber) reattach(attach func(ctx context.Context) (*janus.Handle, uint64, error)) (bool, error) {
 	previous, generation := p.reconnectState()
 	if previous == nil {
-		return
+		return false, nil
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), p.mcu.settings.Timeout())
 	defer cancel()
-	handle, pub, err := p.mcu.getOrCreateSubscriberHandle(ctx, p.publisher, p.streamType)
+	handle, roomId, err := attach(ctx)
 	// A lookup may have waited for the publisher across a close or another reconnect.
 	p.mu.Lock()
 	p.mcu.mu.Lock()
@@ -257,20 +260,17 @@ func (p *janusSubscriber) NotifyReconnected() {
 		if handle != nil {
 			_, _ = handle.Detach(ctx)
 		}
-		return
+		return false, nil
 	}
 	if err != nil {
 		p.mcu.mu.Unlock()
 		p.mu.Unlock()
-		// TODO(jojo): Retry?
-		p.logger.Printf("Could not reconnect subscriber for publisher %s: %s", p.publisher, err)
-		p.Close(context.Background())
-		return
+		return false, err
 	}
 
 	p.handle.Store(handle)
 	p.handleId.Store(handle.Id)
-	p.roomId = pub.roomId
+	p.roomId = roomId
 	p.sid = strconv.FormatUint(handle.Id, 10)
 	p.reconnecting.Store(false)
 	p.mcu.mu.Unlock()
@@ -279,6 +279,27 @@ func (p *janusSubscriber) NotifyReconnected() {
 	if _, err := previous.Detach(ctx); err != nil {
 		p.logger.Printf("Error detaching old subscriber handle %d: %s", previous.Id, err)
 	}
+	return true, nil
+}
+
+func (p *janusSubscriber) NotifyReconnected() {
+	reattached, err := p.reattach(func(ctx context.Context) (*janus.Handle, uint64, error) {
+		handle, pub, err := p.mcu.getOrCreateSubscriberHandle(ctx, p.publisher, p.streamType)
+		if err != nil {
+			return nil, 0, err
+		}
+
+		return handle, pub.roomId, nil
+	})
+	if err != nil {
+		// TODO(jojo): Retry?
+		p.logger.Printf("Could not reconnect subscriber for publisher %s: %s", p.publisher, err)
+		p.Close(context.Background())
+		return
+	} else if !reattached {
+		return
+	}
+
 	p.listener.SubscriberSidUpdated(p)
 	p.logger.Printf("Subscriber %d for publisher %s reconnected on handle %d", p.id, p.publisher, p.handleId.Load())
 }

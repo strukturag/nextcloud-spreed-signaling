@@ -139,7 +139,7 @@ func (t *TestMcuListener) SubscriberSidUpdated(subscriber sfu.Subscriber) {
 }
 
 func (t *TestMcuListener) PublisherClosed(publisher sfu.Publisher) {
-
+	t.closed.Store(true)
 }
 
 func (t *TestMcuListener) SubscriberClosed(subscriber sfu.Subscriber) {
