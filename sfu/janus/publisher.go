@@ -127,7 +127,13 @@ func (p *janusPublisher) SetMedia(mt sfu.MediaType) {
 }
 
 func (p *janusPublisher) NotifyReconnected() {
-	ctx := context.TODO()
+	m := p.mcu
+	previous, generation := p.reconnectState()
+	if previous == nil {
+		return
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), m.settings.Timeout())
+	defer cancel()
 	handle, session, roomId, _, err := p.mcu.getOrCreatePublisherHandle(ctx, p.id, p.streamType, p.settings)
 	if err != nil {
 		p.logger.Printf("Could not reconnect publisher %s: %s", p.id, err)
@@ -135,15 +141,32 @@ func (p *janusPublisher) NotifyReconnected() {
 		return
 	}
 
-	if prev := p.handle.Swap(handle); prev != nil {
-		if _, err := prev.Detach(context.Background()); err != nil {
-			p.logger.Printf("Error detaching old publisher handle %d: %s", prev.Id, err)
-		}
+	// Do not publish a handle from an obsolete session or revive a closed client.
+	p.mu.Lock()
+	m.mu.Lock()
+	key := sfu.GetStreamId(p.id, p.streamType)
+	if p.handle.Load() != previous || generation != m.reconnectSession ||
+		(generation != nil && (m.reattaching[key] != p || generation.Id != session)) {
+		m.mu.Unlock()
+		p.mu.Unlock()
+		_, _ = handle.Request(ctx, api.StringMap{"request": "destroy", "room": roomId})
+		_, _ = handle.Detach(ctx)
+		return
 	}
+	p.handle.Store(handle)
 	p.handleId.Store(handle.Id)
 	p.session = session
 	p.roomId = roomId
-
+	p.reconnecting.Store(false)
+	if m.reattaching[key] == p {
+		m.registerPublisherLocked(key, p)
+	}
+	m.mu.Unlock()
+	p.mu.Unlock()
+	p.notifyHandleChanged()
+	if _, err := previous.Detach(ctx); err != nil {
+		p.logger.Printf("Error detaching old publisher handle %d: %s", previous.Id, err)
+	}
 	p.logger.Printf("Publisher %s reconnected on handle %d", p.id, p.handleId.Load())
 }
 
@@ -162,6 +185,9 @@ func (p *janusPublisher) Close(ctx context.Context) {
 		}
 		p.mcu.mu.Lock()
 		key := sfu.GetStreamId(p.id, p.streamType)
+		if p.mcu.reattaching[key] == p {
+			delete(p.mcu.reattaching, key)
+		}
 		if p.mcu.publishers[key] == p {
 			delete(p.mcu.publishers, key)
 		}

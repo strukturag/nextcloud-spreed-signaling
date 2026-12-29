@@ -454,7 +454,9 @@ func (gateway *Gateway) recv() {
 			gateway.conn = nil
 			gateway.writeMu.Unlock()
 			gateway.cancelTransactions()
-			go gateway.listener.ConnectionInterrupted()
+			if !gateway.closer.IsClosed() {
+				go gateway.listener.ConnectionInterrupted()
+			}
 			return
 		}
 
@@ -465,7 +467,9 @@ func (gateway *Gateway) recv() {
 			gateway.conn = nil
 			gateway.writeMu.Unlock()
 			gateway.cancelTransactions()
-			go gateway.listener.ConnectionInterrupted()
+			if !gateway.closer.IsClosed() {
+				go gateway.listener.ConnectionInterrupted()
+			}
 			break
 		}
 
