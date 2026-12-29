@@ -148,8 +148,8 @@ type ClientSession struct {
 	// +checklocks:roomSessionIdLock
 	roomSessionId api.RoomSessionId
 
-	// Uses "mu" as locker, can be signaled without holding the lock.
-	publishersCond sync.Cond // +checklocksignore
+	// +checklocks:mu
+	publishersCond sync.Cond
 
 	// +checklocks:mu
 	publishers map[sfu.StreamType]sfu.Publisher
@@ -1435,6 +1435,8 @@ func (s *ClientSession) GetOrCreatePublisher(ctx context.Context, mcu sfu.SFU, s
 // +checklocks:s.mu
 func (s *ClientSession) waitForCreatingPublisherLocked(ctx context.Context, streamType sfu.StreamType) (sfu.Publisher, bool) {
 	stop := context.AfterFunc(ctx, func() {
+		s.mu.Lock()
+		defer s.mu.Unlock()
 		s.publishersCond.Broadcast()
 	})
 	defer stop()
@@ -1469,6 +1471,8 @@ func (s *ClientSession) GetOrWaitForPublisher(ctx context.Context, streamType sf
 	}
 
 	stop := context.AfterFunc(ctx, func() {
+		s.mu.Lock()
+		defer s.mu.Unlock()
 		s.publishersCond.Broadcast()
 	})
 	defer stop()

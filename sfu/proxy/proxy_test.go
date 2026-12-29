@@ -58,6 +58,7 @@ import (
 	"github.com/strukturag/nextcloud-spreed-signaling/v2/sfu"
 	"github.com/strukturag/nextcloud-spreed-signaling/v2/sfu/mock"
 	"github.com/strukturag/nextcloud-spreed-signaling/v2/sfu/proxy/testserver"
+	signalingtest "github.com/strukturag/nextcloud-spreed-signaling/v2/test"
 )
 
 const (
@@ -2036,4 +2037,28 @@ func Test_ProxyReloadSkipVerify(t *testing.T) {
 		assert.Nil(dialer.TLSClientConfig)
 		assert.Equal(3*time.Second, dialer.HandshakeTimeout)
 	}
+}
+
+func Test_ProxyWaitForPublisherConnectionCancelled(t *testing.T) {
+	t.Parallel()
+
+	mcu := &proxySFU{}
+	mcu.mu.Lock()
+	mcu.publishersCond.L = &mcu.mu
+	mcu.mu.Unlock()
+	signalingtest.AssertCancelledWait(t, func(ctx context.Context) {
+		assert.Nil(t, mcu.waitForPublisherConnection(ctx, "publisher-id", sfu.StreamTypeVideo))
+	})
+}
+
+func Test_ProxyWaitUntilConnectedCancelled(t *testing.T) {
+	t.Parallel()
+
+	conn := &proxyConnection{}
+	conn.mu.Lock()
+	conn.connectedCond.L = &conn.mu
+	conn.mu.Unlock()
+	signalingtest.AssertCancelledWait(t, func(ctx context.Context) {
+		assert.ErrorIs(t, conn.waitUntilConnected(ctx), context.Canceled)
+	})
 }

@@ -397,6 +397,7 @@ type proxyConnection struct {
 	trackClose        atomic.Bool
 	temporary         atomic.Bool
 
+	// +checklocks:mu
 	connectedCond sync.Cond
 
 	msgId      atomic.Int64
@@ -892,6 +893,8 @@ func (c *proxyConnection) waitUntilConnected(ctx context.Context) error {
 	}
 
 	stop := context.AfterFunc(ctx, func() {
+		c.mu.Lock()
+		defer c.mu.Unlock()
 		c.connectedCond.Broadcast()
 	})
 	defer stop()
@@ -1556,7 +1559,8 @@ type proxySFU struct {
 
 	mu sync.RWMutex
 	// +checklocks:mu
-	publishers     map[sfu.StreamId]*proxyConnection
+	publishers map[sfu.StreamId]*proxyConnection
+	// +checklocks:mu
 	publishersCond sync.Cond
 
 	continentsMap atomic.Value
@@ -2292,6 +2296,8 @@ func (m *proxySFU) waitForPublisherConnection(ctx context.Context, publisher api
 	}
 
 	stop := context.AfterFunc(ctx, func() {
+		m.mu.Lock()
+		defer m.mu.Unlock()
 		m.publishersCond.Broadcast()
 	})
 	defer stop()
