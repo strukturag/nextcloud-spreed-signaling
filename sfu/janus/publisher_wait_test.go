@@ -9,10 +9,12 @@ import (
 	"testing/synctest"
 	"time"
 
+	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
 	"github.com/strukturag/nextcloud-spreed-signaling/v2/api"
 	"github.com/strukturag/nextcloud-spreed-signaling/v2/sfu"
+	signalingtest "github.com/strukturag/nextcloud-spreed-signaling/v2/test"
 )
 
 func Test_JanusPublisherWaitAcrossReconnect(t *testing.T) {
@@ -103,4 +105,19 @@ func Test_JanusPublisherWaitRegistration(t *testing.T) {
 	defer mcu.mu.Unlock()
 	delete(mcu.publishers, key)
 	require.Same(t, waiting, mcu.publisherCreated[key])
+}
+
+func Test_JanusPublisherWaitCancelled(t *testing.T) {
+	t.Parallel()
+	mcu, _ := newMcuJanusForTesting(t)
+
+	// The context is cancelled after it was checked but before the lookup waits.
+	signalingtest.AssertCancelledWait(t, func(ctx context.Context) {
+		_, err := mcu.getPublisher(ctx, "absent", sfu.StreamTypeVideo)
+		assert.ErrorIs(t, err, context.Canceled)
+
+		mcu.mu.Lock()
+		defer mcu.mu.Unlock()
+		assert.Empty(t, mcu.publisherCreated)
+	})
 }
